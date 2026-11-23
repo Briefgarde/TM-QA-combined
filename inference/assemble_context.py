@@ -3,7 +3,7 @@ from tqdm import tqdm
 def assemble_context(
     pool_entry: dict,
     scored: list[dict],
-    abstracts: dict,
+    abstracts: dict | None,
     tokenizer,
     mode: str = "reranked",
     top_k: int = 10,
@@ -18,11 +18,11 @@ def assemble_context(
                               answer and pubmed_ids.
         scored              : Reranked candidate list from rerank(). Required for
                               mode='reranked', ignored for mode='full'.
-        abstracts           : Full abstracts dict mapping PubMed ID to sentence list.
-                              Required for mode='full', ignored for mode='reranked'.
+        abstracts           : Unused, kept for backward compatibility (may be None).
+                              mode='full' now reads pool_entry['candidates'] directly.
         tokenizer           : GenLM tokenizer, used for token counting.
         mode                : 'reranked' uses top_k sentences from scored in reranked order.
-                              'full' uses all sentences from abstracts in original order.
+                              'full' uses all pool candidates in original (abstract) order.
         top_k               : Number of top sentences to use in reranked mode.
         max_context_tokens  : Maximum number of tokens allowed for the prompt context,
                               leaving headroom in the model's context window for generation.
@@ -45,12 +45,9 @@ def assemble_context(
     if mode == "reranked":
         sentence_pool = [c['sentence'] for c in scored[:top_k]]
     elif mode == "full":
-        sentence_pool = [
-            sentence
-            for pid in pool_entry['pubmed_ids']
-            if pid in abstracts
-            for sentence in abstracts[pid]
-        ]
+        # The pool's candidates are already every abstract sentence, in pubmed_ids
+        # order and original sentence order, so no external abstracts dict is needed.
+        sentence_pool = [c['sentence'] for c in pool_entry['candidates']]
     else:
         raise ValueError(f"Unknown mode '{mode}'. Expected 'reranked' or 'full'.")
 
@@ -85,7 +82,7 @@ def assemble_context(
 def assemble_context_dataset(
     pool: list[dict],
     scored_list: list[list[dict]],
-    abstracts: dict,
+    abstracts: dict | None,
     tokenizer,
     mode: str = "reranked",
     top_k: int = 10,
@@ -99,7 +96,7 @@ def assemble_context_dataset(
         pool               : Full candidate pool (train_pool, test_pool, or val_pool).
         scored_list        : List of rerank() outputs aligned with pool by index.
                              Pass None for mode='full'.
-        abstracts          : Full abstracts dict.
+        abstracts          : Unused, kept for backward compatibility (may be None).
         tokenizer          : GenLM tokenizer.
         mode               : 'reranked' or 'full'.
         top_k              : Number of top sentences for reranked mode.

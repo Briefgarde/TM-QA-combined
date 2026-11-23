@@ -12,13 +12,40 @@ import sys
 import bert_score.utils as bert_score_utils
 from transformers import AutoTokenizer, StoppingCriteria, StoppingCriteriaList
 
-class NewlineStoppingCriteria(StoppingCriteria):
-    """Stops generation when a newline token is produced."""
-    def __init__(self, newline_token_ids: list[int]):
-        self.newline_token_ids = set(newline_token_ids)
+# OLD (deprecated): token-ID based newline stopping.
+# Problems:
+#   - only checked row 0 of the batch (input_ids[0, -1]) and returned a single bool,
+#     so in generate_dataset_batch the WHOLE batch stopped as soon as sample 0 emitted
+#     a newline -> other samples were truncated.
+#   - tokenizer-dependent: misses merged tokens like ".\n" (BPE tokenizers), and with
+#     SentencePiece tokenizers (Llama-2, Mistral) encode("\n") also yields the bare
+#     space token "▁", which would stop on ordinary spaces.
+# Replaced by stop_strings (see _newline_stop_kwargs / _cut_at_newline below).
+#
+# class NewlineStoppingCriteria(StoppingCriteria):
+#     """Stops generation when a newline token is produced."""
+#     def __init__(self, newline_token_ids: list[int]):
+#         self.newline_token_ids = set(newline_token_ids)
+#
+#     def __call__(self, input_ids, scores, **kwargs):
+#         return input_ids[0, -1].item() in self.newline_token_ids
 
-    def __call__(self, input_ids, scores, **kwargs):
-        return input_ids[0, -1].item() in self.newline_token_ids
+
+def _newline_stop_kwargs(tokenizer) -> dict:
+    """
+    model.generate() kwargs that stop each sequence (per row, batch-safe) as soon
+    as its decoded text contains a newline. Works for any tokenizer, including
+    tokens that merge the newline with other characters (e.g. ".\\n").
+    """
+    return {'stop_strings': ["\n"], 'tokenizer': tokenizer}
+
+
+def _cut_at_newline(text: str) -> str:
+    """
+    Keeps only the text before the first newline. Needed with stop_strings because
+    the token that triggered the stop may carry characters after the newline.
+    """
+    return text.split("\n", 1)[0].strip()
 
 
 def generate(
@@ -54,48 +81,66 @@ def generate(
     """
     prompt = context_entry['prompt']
 
-    if use_newline_stop and stopping_criteria is None:
-        newline_ids = tokenizer.encode("\n", add_special_tokens=False)
-        newline_ids += tokenizer.encode("\n\n", add_special_tokens=False)
-        stopping_criteria = StoppingCriteriaList([
-            NewlineStoppingCriteria(newline_ids)
-        ])
+    # OLD (deprecated): token-ID newline stopping, see NewlineStoppingCriteria above.
+    # if use_newline_stop and stopping_criteria is None:
+    #     newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+    #     newline_ids += tokenizer.encode("\n\n", add_special_tokens=False)
+    #     stopping_criteria = StoppingCriteriaList([
+    #         NewlineStoppingCriteria(newline_ids)
+    #     ])
 
     #timing including tokenizing the prompt and generation
     start = time.perf_counter()
-    
+
     inputs = tokenizer(
         prompt,
         return_tensors='pt',
         truncation=True,
         max_length=tokenizer.model_max_length
     ).to(model.device)
-    
-    
+
+
+    # OLD (deprecated):
+    # if use_newline_stop:
+    #     with torch.no_grad():
+    #         output_ids = model.generate(
+    #             **inputs,
+    #             max_new_tokens=max_new_tokens,
+    #             do_sample=False,
+    #             repetition_penalty=repetition_penalty,
+    #             pad_token_id=tokenizer.eos_token_id,
+    #             stopping_criteria=stopping_criteria
+    #         )
+    # else:
+    #     with torch.no_grad():
+    #         output_ids = model.generate(
+    #             **inputs,
+    #             max_new_tokens=max_new_tokens,
+    #             do_sample=False,
+    #             repetition_penalty=repetition_penalty,
+    #             pad_token_id=tokenizer.eos_token_id,
+    #         )
+    generate_kwargs = dict(
+        **inputs,
+        max_new_tokens=max_new_tokens,
+        do_sample=False,
+        repetition_penalty=repetition_penalty,
+        pad_token_id=tokenizer.eos_token_id,
+    )
     if use_newline_stop:
-        with torch.no_grad():
-            output_ids = model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                repetition_penalty=repetition_penalty,
-                pad_token_id=tokenizer.eos_token_id,
-                stopping_criteria=stopping_criteria
-            )
-    else: 
-        with torch.no_grad():
-            output_ids = model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                repetition_penalty=repetition_penalty,
-                pad_token_id=tokenizer.eos_token_id,
-            )
+        generate_kwargs.update(_newline_stop_kwargs(tokenizer))
+    if stopping_criteria is not None:  # custom criteria still supported
+        generate_kwargs['stopping_criteria'] = stopping_criteria
+
+    with torch.no_grad():
+        output_ids = model.generate(**generate_kwargs)
     elapsed_ms = (time.perf_counter() - start) * 1000
-    
+
     prompt_length = inputs['input_ids'].shape[1]
     generated_ids = output_ids[0][prompt_length:]
     generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
+    if use_newline_stop:
+        generated_text = _cut_at_newline(generated_text)
 
     return {
         'id': context_entry['id'],
@@ -160,12 +205,13 @@ def generatewithLogitScoring(
 
     prompt = context_entry['prompt']
 
-    if use_newline_stop and stopping_criteria is None:
-        newline_ids = tokenizer.encode("\n", add_special_tokens=False)
-        newline_ids += tokenizer.encode("\n\n", add_special_tokens=False)
-        stopping_criteria = StoppingCriteriaList([
-            NewlineStoppingCriteria(newline_ids)
-        ])
+    # OLD (deprecated): token-ID newline stopping, see NewlineStoppingCriteria above.
+    # if use_newline_stop and stopping_criteria is None:
+    #     newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+    #     newline_ids += tokenizer.encode("\n\n", add_special_tokens=False)
+    #     stopping_criteria = StoppingCriteriaList([
+    #         NewlineStoppingCriteria(newline_ids)
+    #     ])
 
     start = time.perf_counter()
 
@@ -204,7 +250,12 @@ def generatewithLogitScoring(
         repetition_penalty=repetition_penalty,
         pad_token_id=tokenizer.eos_token_id,
     )
+    # OLD (deprecated):
+    # if use_newline_stop:
+    #     generate_kwargs['stopping_criteria'] = stopping_criteria
     if use_newline_stop:
+        generate_kwargs.update(_newline_stop_kwargs(tokenizer))
+    if stopping_criteria is not None:  # custom criteria still supported
         generate_kwargs['stopping_criteria'] = stopping_criteria
 
     with torch.no_grad():
@@ -214,6 +265,8 @@ def generatewithLogitScoring(
 
     generated_ids = output_ids[0][prompt_length:]
     generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
+    if use_newline_stop:
+        generated_text = _cut_at_newline(generated_text)
 
     return {
         'id': context_entry['id'],
@@ -252,12 +305,13 @@ def generate_dataset(
         List of generation result dicts, one per query, in the same order as contexts.
     """
     stopping_criteria = None
-    if use_newline_stop:
-        newline_ids = tokenizer.encode("\n", add_special_tokens=False)
-        newline_ids += tokenizer.encode("\n\n", add_special_tokens=False)
-        stopping_criteria = StoppingCriteriaList([
-            NewlineStoppingCriteria(newline_ids)
-        ])
+    # OLD (deprecated): newline stopping is now handled inside generate() via stop_strings.
+    # if use_newline_stop:
+    #     newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+    #     newline_ids += tokenizer.encode("\n\n", add_special_tokens=False)
+    #     stopping_criteria = StoppingCriteriaList([
+    #         NewlineStoppingCriteria(newline_ids)
+    #     ])
     results = []
     for entry in tqdm(contexts, desc="Generating answers"):
         results.append(generate(
@@ -284,11 +338,12 @@ def generate_dataset_batch(
     original_padding_side = tokenizer.padding_side
     tokenizer.padding_side = 'left'
 
-    stopping_criteria = None
-    if use_newline_stop:
-        newline_ids  = tokenizer.encode("\n",   add_special_tokens=False)
-        newline_ids += tokenizer.encode("\n\n", add_special_tokens=False)
-        stopping_criteria = StoppingCriteriaList([NewlineStoppingCriteria(newline_ids)])
+    # OLD (deprecated): stopped the whole batch when row 0 hit a newline.
+    # stopping_criteria = None
+    # if use_newline_stop:
+    #     newline_ids  = tokenizer.encode("\n",   add_special_tokens=False)
+    #     newline_ids += tokenizer.encode("\n\n", add_special_tokens=False)
+    #     stopping_criteria = StoppingCriteriaList([NewlineStoppingCriteria(newline_ids)])
 
     results = [None] * len(contexts)
 
@@ -314,8 +369,13 @@ def generate_dataset_batch(
             repetition_penalty=repetition_penalty,
             pad_token_id=tokenizer.eos_token_id,
         )
+        # OLD (deprecated):
+        # if use_newline_stop:
+        #     generate_kwargs['stopping_criteria'] = stopping_criteria
         if use_newline_stop:
-            generate_kwargs['stopping_criteria'] = stopping_criteria
+            # stop_strings is evaluated per row: finished rows get padded,
+            # the others keep generating.
+            generate_kwargs.update(_newline_stop_kwargs(tokenizer))
 
         with torch.no_grad():
             output_ids = model.generate(**generate_kwargs)
@@ -340,6 +400,8 @@ def generate_dataset_batch(
                 generated_ids  = generated_ids[:last_real + 1]
 
             generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
+            if use_newline_stop:
+                generated_text = _cut_at_newline(generated_text)
 
             results[batch_start + i] = {
                 'id'              : entry['id'],
@@ -551,13 +613,21 @@ def evaluate_generation_dataset(
         for i, entry in enumerate(tqdm(generation_results, desc="Evaluating generation"))
     ]
 
+    averaged = average_generation_metrics(per_query_results)
+
+    return per_query_results, averaged
+
+
+def average_generation_metrics(per_query_results: list[dict]) -> dict:
+    """
+    Macro-averages every numeric metric over the per-query results of evaluate_generation().
+    Also used by evaluation/mergeShards.py to recompute the averages of a run split into shards.
+    """
     numeric_keys = [
         k for k in per_query_results[0].keys()
         if k not in ('id', 'query', 'generated', 'answer', 'prompt')
     ]
-    averaged = {
+    return {
         metric: float(np.mean([r[metric] for r in per_query_results]))
         for metric in numeric_keys
     }
-
-    return per_query_results, averaged
