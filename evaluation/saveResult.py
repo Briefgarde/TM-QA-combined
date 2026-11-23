@@ -10,7 +10,10 @@ def save_results_reranker(
     model_path_or_name: str,
     threshold: float,
     k_values: list[int],
-    output_dir: str = "."
+    output_dir: str = ".",
+    query_ids: list | None = None,
+    run_metadata: dict | None = None,
+    filename_suffix: str = ""
 ) -> None:
     """
     Saves ranked output and evaluation metrics to JSON files.
@@ -23,6 +26,11 @@ def save_results_reranker(
         threshold          : Threshold used for binary label computation.
         k_values           : k values used in evaluation.
         output_dir         : Directory to write output files.
+        query_ids          : Optional pool ids, one per query, stored in each ranked_output entry
+                             (lets mergeShards.py check that shards don't overlap).
+        run_metadata       : Optional extra metadata (dataset, pool, query range...) added to
+                             the file's "metadata" block.
+        filename_suffix    : Optional tag inserted in the filename, e.g. "_q0-1083" for a shard.
     """
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     model_slug = model_path_or_name.replace("/", "_")
@@ -36,6 +44,10 @@ def save_results_reranker(
         }
         for candidates, meta in zip(scored, metadata)
     ]
+    if query_ids is not None:
+        if len(query_ids) != len(fused):
+            raise ValueError(f"{len(query_ids)} query_ids for {len(fused)} queries")
+        fused = [{"id": qid, **entry} for qid, entry in zip(query_ids, fused)]
 
     results_payload = {
         "metadata": {
@@ -43,13 +55,14 @@ def save_results_reranker(
             "threshold": threshold,
             "k_values": k_values,
             "timestamp": timestamp,
-            "n_queries": len(scored)
+            "n_queries": len(scored),
+            **(run_metadata or {})
         },
         "metrics": metrics,
         "ranked_output": fused
     }
 
-    output_path = Path(output_dir) / f"{model_slug}_{timestamp}_thresh{threshold}.json"
+    output_path = Path(output_dir) / f"{model_slug}{filename_suffix}_{timestamp}_thresh{threshold}.json"
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     
@@ -64,7 +77,8 @@ def save_result_generation(
     averaged: dict,
     metadata: dict,
     model_path_or_name: str,
-    output_dir: str
+    output_dir: str,
+    filename_suffix: str = ""
 ) -> None:
     """
     Saves generation evaluation results to a single JSON file.
@@ -76,6 +90,7 @@ def save_result_generation(
                              reranking configuration.
         model_path_or_name : GenLM identifier, used in filename.
         output_dir         : Directory to write output file. Created if it does not exist.
+        filename_suffix    : Optional tag inserted in the filename, e.g. "_q0-1083" for a shard.
     """
     
 
@@ -90,7 +105,7 @@ def save_result_generation(
     mode = metadata.get("generationMetadata", {}).get("modeContextAssembling", "unknown")
     k = metadata.get("generationMetadata", {}).get("topk", {})
     split = metadata.get("split", {})
-    filename = f"{model_slug}_top{k}_{mode}_{split}_{timestamp}.json"
+    filename = f"{model_slug}_top{k}_{mode}_{split}{filename_suffix}_{timestamp}.json"
 
     output_path = Path(output_dir) / filename
     output_path.parent.mkdir(parents=True, exist_ok=True)

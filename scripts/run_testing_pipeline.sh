@@ -14,6 +14,10 @@
 #SBATCH --job-name=testing_pipeline
 #SBATCH --partition=shared-gpu
 #SBATCH --gres=gpu:nvidia_a100-pcie-40gb:1
+# For quick/test runs, override on the command line instead of editing this file
+# (command-line options take precedence over #SBATCH lines), e.g. any GPU with >=24GB:
+#   DEBUG_N=100 sbatch --gres=gpu:nvidia_geforce_rtx_3090:1 --time=02:00:00 scripts/run_testing_pipeline.sh
+# Avoid a generic VramPerGpu request: it can land on Blackwell GPUs, unsupported by torch 2.6.0+cu124.
 #SBATCH --time=12:00:00
 #SBATCH --mem=64G
 #SBATCH --cpus-per-task=8
@@ -29,15 +33,20 @@ PYTHON_BIN="/home/users/v/vollert/.conda/envs/tmqa/bin/python"
 # Configuration. Pattern: export VAR="${VAR:-default}"
 # -> uses the value passed at submit time if any, otherwise the default.
 # Booleans accept true/false, 1/0, yes/no (anything else makes the Python script stop).
-# Relative paths are relative to evaluation/ (the script is run from there).
+# Relative paths are relative to evaluation/ (the script is run from there). 
 # ============================================================
 
 # ---------- General / data ----------
 export DEBUG_N="${DEBUG_N:-}"                                  # empty = full run, N = first N queries only
+# Query range (python slice pool[START_IDX:END_IDX]), used to split a long run into shards
+# that fit in the 12h limit; merge them afterwards with evaluation/mergeShards.py.
+# Empty = whole pool. DEBUG_N = N queries starting at START_IDX (cannot be combined with END_IDX).
+export START_IDX="${START_IDX:-}"                              # empty = 0
+export END_IDX="${END_IDX:-}"                                  # empty = end of pool (exclusive)
 export USE_PRECOMPUTE_FILE="${USE_PRECOMPUTE_FILE:-true}"      # must stay true, testingScript only loads pools
 export POOL_PATH="${POOL_PATH:-test_pool.json}"                # test_pool.json | pubmedqa_oracle_pool_fixed.json | ../data/PubMedQA/pubmedqa_rag_pool_fixed.json
 export DATASET="${DATASET:-BioASQ-training14b}"                # label saved in metadata: BioASQ-training14b | PubMedQA-oracle | PubMedQA-rag
-export SPLIT="${SPLIT:-test}"                                  # label saved in metadata and filename
+export SPLIT="${SPLIT:-test}"                                  # label saved in metadata and filename # only for BioASQ really. 
 
 # ---------- Reranker ----------
 # Reranker model: local path or HF name (read by testingScript.py as MODEL_NAME_RERANKER).
@@ -48,7 +57,7 @@ export OUTPUT_DIR_RERANKER_RESULT="${OUTPUT_DIR_RERANKER_RESULT:-result/${DATASE
 
 # ---------- Generation ----------
 export MODEL_NAME_GEN="${MODEL_NAME_GEN:-stanford-crfm/BioMedLM}"
-export MODE_CONTEXT_ASSEMBLING="${MODE_CONTEXT_ASSEMBLING:-reranked}"  # reranked (top-k 1,2,3,5) | full
+export MODE_CONTEXT_ASSEMBLING="${MODE_CONTEXT_ASSEMBLING:-reranked}"  # reranked (top-k 1,2,3,5) or full
 export MAX_NEW_TOKEN="${MAX_NEW_TOKEN:-100}"                   # tokens reserved for generation
 export MAX_CONTEXT_TOKEN="${MAX_CONTEXT_TOKEN:-1024}"          # model's TOTAL window; context budget = this - MAX_NEW_TOKEN
 # $'...' is required so that \n becomes a real newline (plain "..." would pass a literal backslash-n).
@@ -76,6 +85,8 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
 echo "----- Configuration -----"
 echo "DEBUG_N:                    ${DEBUG_N:-None (full run)}"
+echo "START_IDX:                  ${START_IDX:-0}"
+echo "END_IDX:                    ${END_IDX:-end of pool}"
 echo "USE_PRECOMPUTE_FILE:        $USE_PRECOMPUTE_FILE"
 echo "POOL_PATH:                  $POOL_PATH"
 echo "DATASET:                    $DATASET"

@@ -2,16 +2,14 @@ import sys
 sys.path.append('../')
 # so that it sits at the root of the program. 
 
-from data.load_dataset import load_bioASQ, build_candidate_pool_bioASQ
 from models.load_reranker import load_reranker, load_genLM
 from saveResult import save_results_reranker, save_result_generation
 from inference.rerank import rerank, evaluate_reranker_dataset
-from inference.generate import generate_dataset, generate_dataset_batch, evaluate_generation_dataset
+from inference.generate import generate_dataset_batch, evaluate_generation_dataset
 from inference.assemble_context import assemble_context_dataset
 import json
 from tqdm import tqdm
 import os
-from pprint import pp
 import torch
 
 
@@ -34,12 +32,17 @@ def env_bool(name: str, default: bool) -> bool:
 
 
 DEBUG_N = int(os.environ["DEBUG_N"]) if os.environ.get("DEBUG_N") else None
+# Query range pool[START_IDX:END_IDX], to split a long run into shards (see mergeShards.py).
+START_IDX = int(os.environ["START_IDX"]) if os.environ.get("START_IDX") else None
+END_IDX = int(os.environ["END_IDX"]) if os.environ.get("END_IDX") else None
 USE_PRECOMPUTE_FILE = env_bool("USE_PRECOMPUTE_FILE", True)
 POOL_PATH = str(os.environ["POOL_PATH"]) if os.environ.get("POOL_PATH") else None
 DATASET = str(os.environ["DATASET"]) if os.environ.get("DATASET") else "unknown" # e.g. BioASQ-training14b, PubMedQA-oracle, PubMedQA-rag
 SPLIT = str(os.environ["SPLIT"]) if os.environ.get("SPLIT") else "test"
 
 print(f"{DEBUG_N=}")
+print(f"{START_IDX=}")
+print(f"{END_IDX=}")
 print(f"{USE_PRECOMPUTE_FILE=}")
 print(f"{POOL_PATH=}")
 print(f"{DATASET=}")
@@ -72,7 +75,43 @@ if USE_PRECOMPUTE_FILE: # this default to true if not provided
     with open(test_pool_path, "r", encoding="utf-8") as test_p_json:
         test_pool = json.load(test_p_json)
 
-pool_slice = test_pool if DEBUG_N is None else test_pool[:DEBUG_N]
+def resolve_slice(pool_size: int, start_idx, end_idx, debug_n) -> tuple[int, int]:
+    """
+    Returns the (start, end) range of the pool to process, as in pool[start:end].
+    - nothing set            -> whole pool
+    - START_IDX / END_IDX    -> that range (END_IDX exclusive); must lie within the pool
+    - DEBUG_N                -> DEBUG_N queries starting at START_IDX (clipped to the pool end,
+                                like the old pool[:DEBUG_N]); cannot be combined with END_IDX
+    """
+    if debug_n is not None and end_idx is not None:
+        raise ValueError("Set either DEBUG_N or END_IDX, not both.")
+    start = 0 if start_idx is None else start_idx
+    if debug_n is not None:
+        end = min(start + debug_n, pool_size)
+    else:
+        end = pool_size if end_idx is None else end_idx
+    if not (0 <= start < end <= pool_size):
+        raise ValueError(f"Invalid query range [{start}:{end}] for a pool of {pool_size} queries.")
+    return start, end
+
+POOL_SIZE = len(test_pool)
+SLICE_START, SLICE_END = resolve_slice(POOL_SIZE, START_IDX, END_IDX, DEBUG_N)
+IS_SHARD = (SLICE_START, SLICE_END) != (0, POOL_SIZE)
+# Tag added to result filenames when only part of the pool is processed, e.g. "_q0-1083".
+SHARD_TAG = f"_q{SLICE_START}-{SLICE_END}" if IS_SHARD else ""
+print(f"Processing queries [{SLICE_START}:{SLICE_END}] out of {POOL_SIZE}")
+
+pool_slice = test_pool[SLICE_START:SLICE_END]
+
+# Saved in every result file, so shards can be checked and merged later.
+slice_metadata = {
+    "dataset": DATASET,
+    "split": SPLIT,
+    "pool_path": POOL_PATH,
+    "pool_size": POOL_SIZE,
+    "start_idx": SLICE_START,
+    "end_idx": SLICE_END,
+}
 
 queries = [pool_slice[i]['query'] for i in range(len(pool_slice))]
 candidates_list = [pool_slice[i]['candidates'] for i in range(len(pool_slice))]
@@ -105,7 +144,10 @@ if TEST_RERANKER:
             model_path_or_name=modelName,
             threshold=threshold,
             k_values=k_values,
-            output_dir=output_dir
+            output_dir=output_dir,
+            query_ids=[entry['id'] for entry in pool_slice],
+            run_metadata=slice_metadata,
+            filename_suffix=SHARD_TAG
         )
 
 del model, tokenizer # this is only for the reranker
@@ -193,9 +235,7 @@ if modeContextAssembling == "reranked":
             )
 
             metadataPipeline = {
-                "dataset": DATASET,
-                "split": SPLIT,
-                "pool_path": POOL_PATH,
+                **slice_metadata,  # dataset, split, pool_path, pool_size, start_idx, end_idx
                 "debug_n": DEBUG_N,
                 "n_queries": len(pool_slice),
                 "rerankingMetadata": {
@@ -221,7 +261,8 @@ if modeContextAssembling == "reranked":
                 averaged=averaged,
                 metadata=metadataPipeline,
                 model_path_or_name=modelGenName,
-                output_dir=outputDirGen
+                output_dir=outputDirGen,
+                filename_suffix=SHARD_TAG
             )
 elif modeContextAssembling == "full":
     top_k = 0
@@ -252,9 +293,7 @@ elif modeContextAssembling == "full":
             )
 
     metadataPipeline = {
-                "dataset": DATASET,
-                "split": SPLIT,
-                "pool_path": POOL_PATH,
+                **slice_metadata,  # dataset, split, pool_path, pool_size, start_idx, end_idx
                 "debug_n": DEBUG_N,
                 "n_queries": len(pool_slice),
                 "rerankingMetadata": {
@@ -280,7 +319,8 @@ elif modeContextAssembling == "full":
                 averaged=averaged,
                 metadata=metadataPipeline,
                 model_path_or_name=modelGenName,
-                output_dir=outputDirGen
+                output_dir=outputDirGen,
+                filename_suffix=SHARD_TAG
             )
 
 
