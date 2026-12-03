@@ -1,4 +1,40 @@
+import random
+
 from tqdm import tqdm
+
+# Context assembling modes:
+#   reranked : top_k sentences in reranker order (needs the reranker output)
+#   full     : every candidate sentence, in original abstract order
+#   gold     : top_k sentences by gold relevance_score (BioASQ only) -> upper bound for a reranker
+#   random   : top_k randomly chosen sentences (seeded)               -> lower bound for a reranker
+#   none     : no context at all (closed-book)                          -> does context help at all?
+TOP_K_MODES = ("reranked", "gold", "random")   # modes that use top_k
+NO_TOP_K_MODES = ("full", "none")
+VALID_MODES = TOP_K_MODES + NO_TOP_K_MODES
+
+
+def order_candidates(pool_entry: dict, scored: list[dict] | None, mode: str, random_seed: int = 42) -> list[dict]:
+    """
+    Returns the candidate sentences in the order they should be added to the context.
+    - random: the shuffle depends only on (random_seed, query id), so a query gets the same
+      sentences whatever the batch / shard it is in, and top-1 is included in top-2, etc.
+      (nested like the reranked mode).
+    - gold: sorted by relevance_score, descending; ties keep the original abstract order.
+    """
+    candidates = pool_entry['candidates']
+    if mode == "reranked":
+        return scored
+    if mode == "full":
+        return candidates
+    if mode == "gold":
+        return sorted(candidates, key=lambda c: c['relevance_score'], reverse=True)  # stable sort
+    if mode == "random":
+        shuffled = list(candidates)
+        random.Random(f"{random_seed}|{pool_entry['id']}").shuffle(shuffled)
+        return shuffled
+    if mode == "none":
+        return []
+    raise ValueError(f"Unknown mode '{mode}'. Expected one of {VALID_MODES}.")
 
 def assemble_context(
     pool_entry: dict,
@@ -8,7 +44,8 @@ def assemble_context(
     mode: str = "reranked",
     top_k: int = 10,
     max_context_tokens: int = 768,
-    prompt_template: str = "Context: {context}\nQuestion: {query}\nAnswer:"
+    prompt_template: str = "Context: {context}\nQuestion: {query}\nAnswer:",
+    random_seed: int = 42
 ) -> dict:
     """
     Assembles the prompt context for a single query.
@@ -23,10 +60,15 @@ def assemble_context(
         tokenizer           : GenLM tokenizer, used for token counting.
         mode                : 'reranked' uses top_k sentences from scored in reranked order.
                               'full' uses all pool candidates in original (abstract) order.
-        top_k               : Number of top sentences to use in reranked mode.
+                              'gold' uses the top_k candidates by gold relevance_score.
+                              'random' uses top_k randomly chosen candidates (seeded).
+                              'none' uses no context (prompt_template should then have no
+                              {context} placeholder, or it is filled with an empty string).
+        top_k               : Number of top sentences to use in reranked / gold / random mode.
         max_context_tokens  : Maximum number of tokens allowed for the prompt context,
                               leaving headroom in the model's context window for generation.
         prompt_template : Format string with {context} and {query} placeholders.
+        random_seed         : Seed for mode='random'.
 
     Returns:
         Dict with keys:
@@ -42,14 +84,12 @@ def assemble_context(
     query = pool_entry['query']
     answer = pool_entry['answer']
 
-    if mode == "reranked":
-        sentence_pool = [c['sentence'] for c in scored[:top_k]]
-    elif mode == "full":
-        # The pool's candidates are already every abstract sentence, in pubmed_ids
-        # order and original sentence order, so no external abstracts dict is needed.
-        sentence_pool = [c['sentence'] for c in pool_entry['candidates']]
-    else:
-        raise ValueError(f"Unknown mode '{mode}'. Expected 'reranked' or 'full'.")
+    # For mode='full', the pool's candidates are already every abstract sentence, in pubmed_ids
+    # order and original sentence order, so no external abstracts dict is needed.
+    ordered = order_candidates(pool_entry, scored, mode, random_seed)
+    if mode in TOP_K_MODES:
+        ordered = ordered[:top_k]
+    sentence_pool = [c['sentence'] for c in ordered]
 
     # Greedily add sentences until the prompt would exceed max_tokens
     included_sentences = []
@@ -87,7 +127,8 @@ def assemble_context_dataset(
     mode: str = "reranked",
     top_k: int = 10,
     max_context_tokens: int = 768,
-    prompt_template: str = "Context: {context}\nQuestion: {query}\nAnswer:"
+    prompt_template: str = "Context: {context}\nQuestion: {query}\nAnswer:",
+    random_seed: int = 42
 ) -> list[dict]:
     """
     Assembles prompt contexts for the full dataset.
@@ -95,13 +136,14 @@ def assemble_context_dataset(
     Args:
         pool               : Full candidate pool (train_pool, test_pool, or val_pool).
         scored_list        : List of rerank() outputs aligned with pool by index.
-                             Pass None for mode='full'.
+                             Only needed for mode='reranked' (pass None otherwise).
         abstracts          : Unused, kept for backward compatibility (may be None).
         tokenizer          : GenLM tokenizer.
-        mode               : 'reranked' or 'full'.
-        top_k              : Number of top sentences for reranked mode.
+        mode               : 'reranked', 'full', 'gold', 'random' or 'none' (see assemble_context).
+        top_k              : Number of top sentences for reranked / gold / random mode.
         max_context_tokens : Token budget for the prompt context.
         prompt_template    : Format string with {context} and {query} placeholders.
+        random_seed        : Seed for mode='random'.
 
     Returns:
         List of context dicts, one per query, in the same order as pool.
@@ -109,7 +151,9 @@ def assemble_context_dataset(
     if mode == "reranked" and scored_list is None:
         raise ValueError("scored_list must be provided for mode='reranked'.")
 
-    if mode == "full":
+    if mode not in VALID_MODES:
+        raise ValueError(f"Unknown mode '{mode}'. Expected one of {VALID_MODES}.")
+    if mode != "reranked":
         scored_list = [None] * len(pool)
 
     contexts = []
@@ -126,7 +170,8 @@ def assemble_context_dataset(
             mode=mode,
             top_k=top_k,
             max_context_tokens=max_context_tokens,
-            prompt_template=prompt_template
+            prompt_template=prompt_template,
+            random_seed=random_seed
         ))
 
     return contexts

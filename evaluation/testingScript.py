@@ -6,7 +6,7 @@ from models.load_reranker import load_reranker, load_genLM
 from saveResult import save_results_reranker, save_result_generation
 from inference.rerank import rerank, evaluate_reranker_dataset
 from inference.generate import generate_dataset_batch, evaluate_generation_dataset
-from inference.assemble_context import assemble_context_dataset
+from inference.assemble_context import assemble_context_dataset, VALID_MODES, TOP_K_MODES
 import json
 from tqdm import tqdm
 import os
@@ -51,21 +51,28 @@ print(f"{SPLIT=}")
 
 
 #----------------#
-# Reranking part
-
-print("starting reranking part")
+# Context mode (read first: it decides whether the reranker is needed at all)
+MODE_CONTEXT_ASSEMBLING = str(os.environ["MODE_CONTEXT_ASSEMBLING"]) if os.environ.get("MODE_CONTEXT_ASSEMBLING") else "reranked"
+# reranked (reranker top-k) | full (all candidates) | gold (top-k by gold label, BioASQ only)
+# | random (k random candidates) | none (no context, closed-book)
+if MODE_CONTEXT_ASSEMBLING not in VALID_MODES:
+    raise ValueError(f"MODE_CONTEXT_ASSEMBLING must be one of {VALID_MODES}, got '{MODE_CONTEXT_ASSEMBLING}'")
+RANDOM_SEED = int(os.environ["RANDOM_SEED"]) if os.environ.get("RANDOM_SEED") else 42  # mode=random only
+print(f"{MODE_CONTEXT_ASSEMBLING=}")
+print(f"{RANDOM_SEED=}")
 
 MODEL_NAME_RERANKER = str(os.environ["MODEL_NAME_RERANKER"]) if os.environ.get("MODEL_NAME_RERANKER") else None
 TEST_RERANKER = env_bool("TEST_RERANKER", False)
 OUTPUT_DIR_RERANKER_RESULT = str(os.environ["OUTPUT_DIR_RERANKER_RESULT"]) if os.environ.get("OUTPUT_DIR_RERANKER_RESULT") else None
+# The reranker runs if its ranking is used for the context, or if its metrics are asked for.
+RUN_RERANKER = MODE_CONTEXT_ASSEMBLING == "reranked" or TEST_RERANKER
 
-print(TEST_RERANKER)
-print(OUTPUT_DIR_RERANKER_RESULT)
-print(MODEL_NAME_RERANKER)
+print(f"{TEST_RERANKER=}")
+print(f"{OUTPUT_DIR_RERANKER_RESULT=}")
+print(f"{MODEL_NAME_RERANKER=}")
+print(f"{RUN_RERANKER=}")
 
 modelName = MODEL_NAME_RERANKER
-
-model, tokenizer = load_reranker(model_path_or_name=modelName)
 
 test_pool_path = POOL_PATH
 
@@ -113,55 +120,77 @@ slice_metadata = {
     "end_idx": SLICE_END,
 }
 
-queries = [pool_slice[i]['query'] for i in range(len(pool_slice))]
-candidates_list = [pool_slice[i]['candidates'] for i in range(len(pool_slice))]
+# gold mode needs real relevance labels: PubMedQA pools have relevance_score 0.0 everywhere,
+# so "gold" would silently be the original sentence order.
+if MODE_CONTEXT_ASSEMBLING == "gold" and not any(
+    c['relevance_score'] > 0 for entry in pool_slice for c in entry['candidates']
+):
+    raise ValueError("mode=gold needs relevance labels, but every relevance_score in this pool is 0 "
+                     "(PubMedQA pools have no sentence-level labels). Use gold on BioASQ only.")
 
-scoreTest = []
-metadataTest = []
-for q, cand in tqdm(zip(queries, candidates_list), total=len(queries), desc="Reranking"):
-    ranked, meta = rerank(query=q, candidates=cand, model=model, tokenizer=tokenizer)
-    scoreTest.append(ranked)
-    metadataTest.append(meta)
+#----------------#
+# Reranking part
 
-k_values=[5,10,15,20] # those are for NDCG@k, P@k, R@k et F1@k, not for the number of sentence included
-output_dir=OUTPUT_DIR_RERANKER_RESULT
+scoreTest = None  # reranker output, only used for the context in mode=reranked
+if RUN_RERANKER:
+    print("starting reranking part")
+    if modelName is None:
+        raise ValueError("MODEL_NAME_RERANKER must be set when the reranker is used.")
 
-# this default to FALSE if not provided
-# since some ds do not have a relevance score, we can't always test on it
-# only bioASQ has a relevance score, PubMedQA does NOT
-if TEST_RERANKER: 
-    thresholds_to_test = [0.3, 0.5, 0.7] 
-    for threshold in thresholds_to_test: 
-        metrics = evaluate_reranker_dataset(
-            scoreTest, metadataTest,
-            threshold=threshold,
-            k_values=k_values
-        )
-        save_results_reranker(
-            scored=scoreTest,
-            metadata=metadataTest,
-            metrics=metrics,
-            model_path_or_name=modelName,
-            threshold=threshold,
-            k_values=k_values,
-            output_dir=output_dir,
-            query_ids=[entry['id'] for entry in pool_slice],
-            run_metadata=slice_metadata,
-            filename_suffix=SHARD_TAG
-        )
+    model, tokenizer = load_reranker(model_path_or_name=modelName)
 
-del model, tokenizer # this is only for the reranker
-torch.cuda.empty_cache()
+    queries = [pool_slice[i]['query'] for i in range(len(pool_slice))]
+    candidates_list = [pool_slice[i]['candidates'] for i in range(len(pool_slice))]
+
+    scoreTest = []
+    metadataTest = []
+    for q, cand in tqdm(zip(queries, candidates_list), total=len(queries), desc="Reranking"):
+        ranked, meta = rerank(query=q, candidates=cand, model=model, tokenizer=tokenizer)
+        scoreTest.append(ranked)
+        metadataTest.append(meta)
+
+    k_values=[5,10,15,20] # those are for NDCG@k, P@k, R@k et F1@k, not for the number of sentence included
+    output_dir=OUTPUT_DIR_RERANKER_RESULT
+
+    # this default to FALSE if not provided
+    # since some ds do not have a relevance score, we can't always test on it
+    # only bioASQ has a relevance score, PubMedQA does NOT
+    if TEST_RERANKER: 
+        thresholds_to_test = [0.3, 0.5, 0.7] 
+        for threshold in thresholds_to_test: 
+            metrics = evaluate_reranker_dataset(
+                scoreTest, metadataTest,
+                threshold=threshold,
+                k_values=k_values
+            )
+            save_results_reranker(
+                scored=scoreTest,
+                metadata=metadataTest,
+                metrics=metrics,
+                model_path_or_name=modelName,
+                threshold=threshold,
+                k_values=k_values,
+                output_dir=output_dir,
+                query_ids=[entry['id'] for entry in pool_slice],
+                run_metadata=slice_metadata,
+                filename_suffix=SHARD_TAG
+            )
+
+    del model, tokenizer # this is only for the reranker
+    torch.cuda.empty_cache()
+else:
+    print(f"Reranker skipped (mode={MODE_CONTEXT_ASSEMBLING} does not use it, TEST_RERANKER=false)")
 
 #--------------#
 # gen part
 print("starting gen part")
 
 MODEL_NAME_GEN = str(os.environ["MODEL_NAME_GEN"]) if os.environ.get("MODEL_NAME_GEN") else "stanford-crfm/BioMedLM"
-MODE_CONTEXT_ASSEMBLING = str(os.environ["MODE_CONTEXT_ASSEMBLING"]) if os.environ.get("MODE_CONTEXT_ASSEMBLING") else "reranked"
 MAX_NEW_TOKEN = int(os.environ["MAX_NEW_TOKEN"]) if os.environ.get("MAX_NEW_TOKEN") else 100
 MAX_CONTEXT_TOKEN = int(os.environ["MAX_CONTEXT_TOKEN"]) if os.environ.get("MAX_CONTEXT_TOKEN") else 1024
 PROMPT_TEMPLATE = str(os.environ["PROMPT_TEMPLATE"]) if os.environ.get("PROMPT_TEMPLATE") else "Context: {context}\nQuestion: {query}\nAnswer:"
+# Used instead of PROMPT_TEMPLATE in mode=none (no "Context:" line at all).
+PROMPT_TEMPLATE_NO_CONTEXT = str(os.environ["PROMPT_TEMPLATE_NO_CONTEXT"]) if os.environ.get("PROMPT_TEMPLATE_NO_CONTEXT") else "Question: {query}\nAnswer:"
 REPETITION_PENALTY = float(os.environ["REPETITION_PENALTY"]) if os.environ.get("REPETITION_PENALTY") else 1.2
 USE_NEWLINE_STOP = env_bool("USE_NEWLINE_STOP", True)
 BATCH_SIZE_GEN = int(os.environ["BATCH_SIZE_GEN"]) if os.environ.get("BATCH_SIZE_GEN") else 4
@@ -174,6 +203,7 @@ print(MODE_CONTEXT_ASSEMBLING)
 print(MAX_NEW_TOKEN)
 print(MAX_CONTEXT_TOKEN)
 print(PROMPT_TEMPLATE)
+print(PROMPT_TEMPLATE_NO_CONTEXT)
 print(REPETITION_PENALTY)
 print(USE_NEWLINE_STOP)
 print(BATCH_SIZE_GEN)
@@ -184,13 +214,12 @@ print(OUTPUT_DIR_GEN)
 modelGenName = MODEL_NAME_GEN 
 # default stanford-crfm/BioMedLM
 modeContextAssembling = MODE_CONTEXT_ASSEMBLING  
-# can be reranked, to use the top-k sentence from the abstract,
-# or full, which uses all of the abstracts as context. 
-# default reranked
+# reranked / gold / random use the top-k sentences (k in top_k_values_to_test),
+# full uses all of the abstracts as context, none uses no context. Default reranked
 maxNewToken = MAX_NEW_TOKEN # token reserved, out of 1024, for generation
 maxContextToken = MAX_CONTEXT_TOKEN-maxNewToken # the leftover token can be used for context. 
 # the default 1024 for BioMedLM, but can be adjusted if using other model. 
-promptTemplate = PROMPT_TEMPLATE 
+promptTemplate = PROMPT_TEMPLATE_NO_CONTEXT if modeContextAssembling == "none" else PROMPT_TEMPLATE
 repetitionPenalty=REPETITION_PENALTY # this penalize the LM for getting stuck in a loop of the exact same sentence. 
 # This is likely to happen in greedy decoding setup, since there's no variability. 
 useNewlineStop = USE_NEWLINE_STOP # default to true
@@ -201,81 +230,25 @@ outputDirGen = OUTPUT_DIR_GEN
 
 modelGen, tokenGen = load_genLM(model_path_or_name=modelGenName)
 
-
-if modeContextAssembling == "reranked":
+if modeContextAssembling in TOP_K_MODES:
     top_k_values_to_test = [1,2,3,5] # this is for the number of sentence to include
     # TODO ^ this needs to be aligned with the paper
-    for top_k in top_k_values_to_test:
-            contexts = assemble_context_dataset(
-                pool=pool_slice,
-                scored_list=scoreTest,
-                abstracts=None,
-                tokenizer=tokenGen,
-                mode=modeContextAssembling,
-                top_k=top_k,
-                max_context_tokens=maxContextToken,
-                prompt_template=promptTemplate
-            )
+else:
+    top_k_values_to_test = [0] # full / none: k does not apply
 
-
-            generated_sets = generate_dataset_batch(
-                contexts=contexts,
-                model=modelGen,
-                tokenizer=tokenGen,
-                max_new_tokens=maxNewToken,
-                repetition_penalty=repetitionPenalty,
-                use_newline_stop=useNewlineStop,
-                batch_size=batchSizeGen
-            )
-
-            per_query_results, averaged = evaluate_generation_dataset(
-                generation_results=generated_sets,
-                bertscore_model_roberta=bertscoreModelRoberta,
-                bertscore_model_biomedical=bertscoreModelBiomedical
-            )
-
-            metadataPipeline = {
-                **slice_metadata,  # dataset, split, pool_path, pool_size, start_idx, end_idx
-                "debug_n": DEBUG_N,
-                "n_queries": len(pool_slice),
-                "rerankingMetadata": {
-                    "modelReranker": modelName,
-                },
-                "generationMetadata": {
-                    "modelGenName": modelGenName,
-                    "modeContextAssembling": "reranked",
-                    "topk": top_k,
-                    "max_new_token": maxNewToken,
-                    "maxContextToken": maxContextToken,
-                    "prompt_template": promptTemplate,
-                    "repetition_penalty": repetitionPenalty,
-                    "bertscore_model_roberta": bertscoreModelRoberta,
-                    "bertscore_model_biomedical": bertscoreModelBiomedical,
-                    "use_newline_stop": useNewlineStop,
-                    "batch_size": batchSizeGen
-                }
-            }
-
-            save_result_generation(
-                per_query_results=per_query_results,
-                averaged=averaged,
-                metadata=metadataPipeline,
-                model_path_or_name=modelGenName,
-                output_dir=outputDirGen,
-                filename_suffix=SHARD_TAG
-            )
-elif modeContextAssembling == "full":
-    top_k = 0
+for top_k in top_k_values_to_test:
     contexts = assemble_context_dataset(
         pool=pool_slice,
         scored_list=scoreTest,
         abstracts=None,
         tokenizer=tokenGen,
-        mode="full",
+        mode=modeContextAssembling,
         top_k=top_k,
         max_context_tokens=maxContextToken,
-        prompt_template=promptTemplate
+        prompt_template=promptTemplate,
+        random_seed=RANDOM_SEED
     )
+
     generated_sets = generate_dataset_batch(
         contexts=contexts,
         model=modelGen,
@@ -287,42 +260,43 @@ elif modeContextAssembling == "full":
     )
 
     per_query_results, averaged = evaluate_generation_dataset(
-                generation_results=generated_sets,
-                bertscore_model_roberta=bertscoreModelRoberta,
-                bertscore_model_biomedical=bertscoreModelBiomedical
-            )
+        generation_results=generated_sets,
+        bertscore_model_roberta=bertscoreModelRoberta,
+        bertscore_model_biomedical=bertscoreModelBiomedical
+    )
+
+    generationMetadata = {
+        "modelGenName": modelGenName,
+        "modeContextAssembling": modeContextAssembling,
+        "topk": top_k,
+        "max_new_token": maxNewToken,
+        "maxContextToken": maxContextToken,
+        "prompt_template": promptTemplate,
+        "repetition_penalty": repetitionPenalty,
+        "bertscore_model_roberta": bertscoreModelRoberta,
+        "bertscore_model_biomedical": bertscoreModelBiomedical,
+        "use_newline_stop": useNewlineStop,
+        "batch_size": batchSizeGen
+    }
+    if modeContextAssembling == "random":
+        generationMetadata["random_seed"] = RANDOM_SEED
 
     metadataPipeline = {
-                **slice_metadata,  # dataset, split, pool_path, pool_size, start_idx, end_idx
-                "debug_n": DEBUG_N,
-                "n_queries": len(pool_slice),
-                "rerankingMetadata": {
-                    "modelReranker": None, # full mode does not use the reranker output
-                },
-                "generationMetadata": {
-                    "modelGenName": modelGenName,
-                    "modeContextAssembling": "full",
-                    "topk": top_k,
-                    "max_new_token": maxNewToken,
-                    "maxContextToken": maxContextToken,
-                    "prompt_template": promptTemplate,
-                    "repetition_penalty": repetitionPenalty,
-                    "bertscore_model_roberta": bertscoreModelRoberta,
-                    "bertscore_model_biomedical": bertscoreModelBiomedical,
-                    "use_newline_stop": useNewlineStop,
-                    "batch_size": batchSizeGen
-                }
-            }
+        **slice_metadata,  # dataset, split, pool_path, pool_size, start_idx, end_idx
+        "debug_n": DEBUG_N,
+        "n_queries": len(pool_slice),
+        "rerankingMetadata": {
+            # only the reranked mode uses the reranker output for the context
+            "modelReranker": modelName if modeContextAssembling == "reranked" else None,
+        },
+        "generationMetadata": generationMetadata
+    }
 
     save_result_generation(
-                per_query_results=per_query_results,
-                averaged=averaged,
-                metadata=metadataPipeline,
-                model_path_or_name=modelGenName,
-                output_dir=outputDirGen,
-                filename_suffix=SHARD_TAG
-            )
-
-
-else: 
-    print(f"modeContextAssembling must be either reranked or full. Current : {modeContextAssembling}")
+        per_query_results=per_query_results,
+        averaged=averaged,
+        metadata=metadataPipeline,
+        model_path_or_name=modelGenName,
+        output_dir=outputDirGen,
+        filename_suffix=SHARD_TAG
+    )

@@ -57,13 +57,22 @@ export OUTPUT_DIR_RERANKER_RESULT="${OUTPUT_DIR_RERANKER_RESULT:-result/${DATASE
 
 # ---------- Generation ----------
 export MODEL_NAME_GEN="${MODEL_NAME_GEN:-stanford-crfm/BioMedLM}"
-export MODE_CONTEXT_ASSEMBLING="${MODE_CONTEXT_ASSEMBLING:-reranked}"  # reranked (top-k 1,2,3,5) or full
+export MODE_CONTEXT_ASSEMBLING="${MODE_CONTEXT_ASSEMBLING:-reranked}"  # reranked | full | gold | random | none (see below)
+#   reranked: reranker top-k (k=1,2,3,5)      full: all candidates, abstract order
+#   gold:     top-k by gold relevance_score (BioASQ only, upper bound for a reranker)
+#   random:   k random candidates (lower bound for a reranker)      none: no context (closed-book)
+#   The reranker only runs for mode=reranked, or when TEST_RERANKER=true:
+#   set TEST_RERANKER=false for gold/random/none to skip it.
+export RANDOM_SEED="${RANDOM_SEED:-42}"                        # mode=random only
 export MAX_NEW_TOKEN="${MAX_NEW_TOKEN:-100}"                   # tokens reserved for generation
 export MAX_CONTEXT_TOKEN="${MAX_CONTEXT_TOKEN:-1024}"          # model's TOTAL window; context budget = this - MAX_NEW_TOKEN
 # $'...' is required so that \n becomes a real newline (plain "..." would pass a literal backslash-n).
 # To override at submit time, also use $'...': PROMPT_TEMPLATE=$'Context: {context}\nQ: {query}\nA:' sbatch ...
 DEFAULT_PROMPT_TEMPLATE=$'Context: {context}\nQuestion: {query}\nAnswer:'
 export PROMPT_TEMPLATE="${PROMPT_TEMPLATE:-$DEFAULT_PROMPT_TEMPLATE}"
+# Template used instead in mode=none (no "Context:" line).
+DEFAULT_PROMPT_TEMPLATE_NO_CONTEXT=$'Question: {query}\nAnswer:'
+export PROMPT_TEMPLATE_NO_CONTEXT="${PROMPT_TEMPLATE_NO_CONTEXT:-$DEFAULT_PROMPT_TEMPLATE_NO_CONTEXT}"
 export REPETITION_PENALTY="${REPETITION_PENALTY:-1.2}"
 export USE_NEWLINE_STOP="${USE_NEWLINE_STOP:-true}"
 export BATCH_SIZE_GEN="${BATCH_SIZE_GEN:-4}"
@@ -96,9 +105,11 @@ echo "TEST_RERANKER:              $TEST_RERANKER"
 echo "OUTPUT_DIR_RERANKER_RESULT: $OUTPUT_DIR_RERANKER_RESULT"
 echo "MODEL_NAME_GEN:             $MODEL_NAME_GEN"
 echo "MODE_CONTEXT_ASSEMBLING:    $MODE_CONTEXT_ASSEMBLING"
+echo "RANDOM_SEED:                $RANDOM_SEED"
 echo "MAX_NEW_TOKEN:              $MAX_NEW_TOKEN"
 echo "MAX_CONTEXT_TOKEN:          $MAX_CONTEXT_TOKEN"
 echo "PROMPT_TEMPLATE:            $PROMPT_TEMPLATE"
+echo "PROMPT_TEMPLATE_NO_CONTEXT: $PROMPT_TEMPLATE_NO_CONTEXT"
 echo "REPETITION_PENALTY:         $REPETITION_PENALTY"
 echo "USE_NEWLINE_STOP:           $USE_NEWLINE_STOP"
 echo "BATCH_SIZE_GEN:             $BATCH_SIZE_GEN"
