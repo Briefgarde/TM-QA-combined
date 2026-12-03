@@ -93,31 +93,33 @@ n_random_negatives = 3
 n_hard_negatives = 2
 batch_size = 16
 
-all_training_pairs = []
 skipped = 0
 
-for entry in tqdm(pool_slice, desc="Building training pairs"):
-    pairs = build_training_pairs(
-        pool_entry=entry,
-        model=model,
-        tokenizer=tokenizer,
-        threshold=threshold,
-        upper_margin=upper_margin,
-        lower_margin=lower_margin,
-        max_positives_per_query=max_positives_per_query,
-        n_random_negatives=n_random_negatives,
-        n_hard_negatives=n_hard_negatives,
-        batch_size=batch_size
-    )
-    if not pairs:
-        skipped += 1
-    all_training_pairs.extend(pairs)
+# for entry in tqdm(pool_slice, desc="Building training pairs"):
+#     pairs = build_training_pairs(
+#         pool_entry=entry,
+#         model=model,
+#         tokenizer=tokenizer,
+#         threshold=threshold,
+#         upper_margin=upper_margin,
+#         lower_margin=lower_margin,
+#         max_positives_per_query=max_positives_per_query,
+#         n_random_negatives=n_random_negatives,
+#         n_hard_negatives=n_hard_negatives,
+#         batch_size=batch_size
+#     )
+#     if not pairs:
+#         skipped += 1
+#     all_training_pairs.extend(pairs)
 
-print(f"Total training pairs: {len(all_training_pairs)}")
-print(f"Queries contributing zero pairs: {skipped}/{len(pool_slice)}")
+# print(f"Total training pairs: {len(all_training_pairs)}")
+# print(f"Queries contributing zero pairs: {skipped}/{len(pool_slice)}")
 
 
 # --------------- Create dataset
+
+with open("all_training_pairs.json", "r", encoding="utf-8") as f:
+    all_training_pairs = json.load(f)
 
 dataset = RerankerDataset(all_training_pairs)
 
@@ -131,7 +133,7 @@ learning_rate = 1e-5
 warmup_ratio = 0.1
 margin=1
 max_grad_norm=1
-threshold=0.5
+val_threshold=0.5  # defines the validation metric, keep fixed (separate from the pair-building threshold)
 k_values=[5,10,15,20]
 val_batch_size=16
 early_stopping_patience=3
@@ -148,7 +150,7 @@ metadata = {
         "warmup_ratio": warmup_ratio,
         "margin": margin,
         "max_grad_norm": max_grad_norm,
-        "threshold": threshold,
+        "val_threshold": val_threshold,
         "k_values": k_values,
         "val_batch_size": val_batch_size,
         "early_stopping_patience": early_stopping_patience
@@ -176,7 +178,7 @@ finetune_result = finetune_reranker(
     warmup_ratio=warmup_ratio,
     margin=margin,
     max_grad_norm=max_grad_norm,
-    threshold=threshold,
+    val_threshold=val_threshold,
     k_values=k_values,
     val_batch_size=val_batch_size,
     early_stopping_patience=early_stopping_patience,
