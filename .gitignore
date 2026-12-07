@@ -13,3 +13,4 @@ infoForClaude.md
 # model weights / finetuning outputs (too large for git)
 *.safetensors
 /models/finetuning/finetuningResult/
+/evaluation/result/analysis/cache/

@@ -3,6 +3,13 @@ from datetime import datetime
 from pathlib import Path
 import os
 
+
+def _model_slug(model_path_or_name: str) -> str:
+    """File-name-safe model name: "ncbi/MedCPT-Cross-Encoder" -> "ncbi_MedCPT-Cross-Encoder",
+    "../models/B1_MedCPT-FT" -> "models_B1_MedCPT-FT" (no leading "." that would hide the file)."""
+    parts = [p for p in model_path_or_name.split("/") if p not in ("", ".", "..")]
+    return "_".join(parts)
+
 def save_results_reranker(
     scored: list[list[dict]],
     metadata: list[dict],
@@ -33,7 +40,7 @@ def save_results_reranker(
         filename_suffix    : Optional tag inserted in the filename, e.g. "_q0-1083" for a shard.
     """
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    model_slug = model_path_or_name.replace("/", "_")
+    model_slug = _model_slug(model_path_or_name)
 
     # Fuse scored and metadata by query index
     fused = [
@@ -101,7 +108,7 @@ def save_result_generation(
     }
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    model_slug = model_path_or_name.replace("/", "_")
+    model_slug = _model_slug(model_path_or_name)
     mode = metadata.get("generationMetadata", {}).get("modeContextAssembling", "unknown")
     k = metadata.get("generationMetadata", {}).get("topk", {})
     split = metadata.get("split", {})
