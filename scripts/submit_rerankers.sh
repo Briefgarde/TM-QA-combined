@@ -23,8 +23,9 @@ cd "$REPO_DIR" || exit 1
 
 # short name | HF model
 RERANKERS=(
-    "MiniLM-L6|cross-encoder/ms-marco-MiniLM-L6-v2"
-    "bge-m3|BAAI/bge-reranker-v2-m3"
+    # "MiniLM-L6|cross-encoder/ms-marco-MiniLM-L6-v2"   # done Dec 2026 (results merged)
+    # "bge-m3|BAAI/bge-reranker-v2-m3"                  # done Dec 2026 (results merged)
+    "MedCPT-FT|../models/B1_MedCPT-FT"                  # B1: official finetuned MedCPT (path relative to evaluation/)
 )
 # dataset label | pool path (relative to evaluation/) | shards
 DATASETS=(

@@ -24,7 +24,7 @@ print(USE_PRECOMPUTE_FILE)
 
 # those might need to come from a .sh script later. 
 # modelName = "ncbi/MedCPT-Cross-Encoder" # while I haven't tested it yet, we should be able to test other reranker really easily. 
-modelName = "../models/finetuning/finetuningResult/run_lr1e-05_epoch5warm_0-1_margin1_maxPos10_maxRneg3_maxHneg2/best_model"
+modelName = "../models/B1_MedCPT-FT"
 
 threshold = 0.5 # % of overlap a sentence must have with a snippet to be considered a good sentence. 
 min_lcs_words = 5 

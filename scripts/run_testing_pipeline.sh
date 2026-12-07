@@ -50,7 +50,7 @@ export SPLIT="${SPLIT:-test}"                                  # label saved in 
 
 # ---------- Reranker ----------
 # Reranker model: local path or HF name (read by testingScript.py as MODEL_NAME_RERANKER).
-export MODEL_NAME_RERANKER="${MODEL_NAME_RERANKER:-../models/finetuning/finetuningResult/run_lr1e-05_epoch5warm_0-1_margin1_maxPos10_maxRneg3_maxHneg2/best_model}"
+export MODEL_NAME_RERANKER="${MODEL_NAME_RERANKER:-../models/B1_MedCPT-FT}"
 #   base model alternative: ncbi/MedCPT-Cross-Encoder
 export TEST_RERANKER="${TEST_RERANKER:-true}"                  # true only for BioASQ; PubMedQA pools have no labels (all 0.0)
 export OUTPUT_DIR_RERANKER_RESULT="${OUTPUT_DIR_RERANKER_RESULT:-result/${DATASET}/reranker}"  # required if TEST_RERANKER=true

@@ -9,3 +9,7 @@ infoForClaude.md
 *.pyc
 *.err
 *.out
+
+# model weights / finetuning outputs (too large for git)
+*.safetensors
+/models/finetuning/finetuningResult/
