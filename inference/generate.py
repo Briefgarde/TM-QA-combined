@@ -334,8 +334,30 @@ def generate_dataset_batch(
     repetition_penalty: float = 1.2,
     use_newline_stop: bool = True,
     batch_size: int = 8,
+    add_special_tokens: bool = True,
 ) -> list[dict]:
+    """
+    Greedy generation over the dataset, in left-padded batches.
+
+    add_special_tokens : False for prompts rendered with a chat template, which already contain
+                         the model's special tokens (Gemma's <bos> would be doubled otherwise).
+                         No effect for BioMedLM (its tokenizer adds no special token).
+    """
     original_padding_side = tokenizer.padding_side
+
+    # Tokens that can end a row: the pad token (filled in after a row has finished) and every
+    # end-of-sequence id of the model (instruction-tuned models stop on an end-of-turn token,
+    # e.g. <|im_end|> for Qwen, <end_of_turn> for Gemma, which differ from tokenizer.eos_token).
+    eos = model.generation_config.eos_token_id
+    eos = eos if isinstance(eos, (list, tuple)) else [eos]
+    end_ids = torch.tensor(sorted({i for i in [tokenizer.pad_token_id, tokenizer.eos_token_id, *eos] if i is not None}))
+
+    # Some instruction-tuned models ship a sampling config (Qwen: temperature 0.7, top_p 0.8,
+    # top_k 20, repetition_penalty 1.05). Generation here is greedy: clear the sampling settings
+    # so the run is deterministic and transformers does not warn about unused flags.
+    greedy_overrides = {}
+    if getattr(model.generation_config, "do_sample", False):
+        greedy_overrides = dict(temperature=None, top_p=None, top_k=None)
     tokenizer.padding_side = 'left'
 
     # OLD (deprecated): stopped the whole batch when row 0 hit a newline.
@@ -360,6 +382,7 @@ def generate_dataset_batch(
             padding=True,
             truncation=True,
             max_length=tokenizer.model_max_length,
+            add_special_tokens=add_special_tokens,
         ).to(model.device)
 
         generate_kwargs = dict(
@@ -367,7 +390,9 @@ def generate_dataset_batch(
             max_new_tokens=max_new_tokens,
             do_sample=False,
             repetition_penalty=repetition_penalty,
-            pad_token_id=tokenizer.eos_token_id,
+            # BioMedLM: pad_token == eos_token (set in load_genLM), as before
+            pad_token_id=tokenizer.pad_token_id,
+            **greedy_overrides,
         )
         # OLD (deprecated):
         # if use_newline_stop:
@@ -393,8 +418,8 @@ def generate_dataset_batch(
             # but more precisely we recover it from the input tensor length + generation offset
             padded_input_len   = inputs['input_ids'].shape[1]
             generated_ids      = output_ids[i][padded_input_len:]
-            # strip trailing pad/eos tokens that may appear after early newline stop
-            non_pad_mask       = generated_ids != tokenizer.eos_token_id
+            # strip trailing pad / end-of-sequence tokens (after the row stopped)
+            non_pad_mask       = ~torch.isin(generated_ids, end_ids.to(generated_ids.device))
             if non_pad_mask.any():
                 last_real      = non_pad_mask.nonzero(as_tuple=False)[-1].item()
                 generated_ids  = generated_ids[:last_real + 1]

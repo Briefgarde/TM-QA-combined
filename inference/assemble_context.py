@@ -45,7 +45,8 @@ def assemble_context(
     top_k: int = 10,
     max_context_tokens: int = 768,
     prompt_template: str = "Context: {context}\nQuestion: {query}\nAnswer:",
-    random_seed: int = 42
+    random_seed: int = 42,
+    prompt_renderer=None
 ) -> dict:
     """
     Assembles the prompt context for a single query.
@@ -69,6 +70,10 @@ def assemble_context(
                               leaving headroom in the model's context window for generation.
         prompt_template : Format string with {context} and {query} placeholders.
         random_seed         : Seed for mode='random'.
+        prompt_renderer     : Optional render(context, query) -> prompt string, used instead of
+                              prompt_template.format (chat models: the full chat-formatted prompt,
+                              see models/generators.chat_renderer). The token budget is checked
+                              on the rendered prompt, special tokens included.
 
     Returns:
         Dict with keys:
@@ -91,21 +96,22 @@ def assemble_context(
         ordered = ordered[:top_k]
     sentence_pool = [c['sentence'] for c in ordered]
 
+    if prompt_renderer is None:
+        def prompt_renderer(context, query):
+            return prompt_template.format(context=context, query=query)
+
     # Greedily add sentences until the prompt would exceed max_tokens
     included_sentences = []
     for sentence in sentence_pool:
         candidate_context = " ".join(included_sentences + [sentence])
-        candidate_prompt = prompt_template.format(
-            context=candidate_context,
-            query=query
-        )
+        candidate_prompt = prompt_renderer(candidate_context, query)
         context_token_count = len(tokenizer.encode(candidate_prompt, add_special_tokens=False))
         if context_token_count > max_context_tokens:
             break
         included_sentences.append(sentence)
 
     final_context = " ".join(included_sentences)
-    final_prompt = prompt_template.format(context=final_context, query=query)
+    final_prompt = prompt_renderer(final_context, query)
     final_token_count = len(tokenizer.encode(final_prompt, add_special_tokens=False))
 
     return {
@@ -128,7 +134,8 @@ def assemble_context_dataset(
     top_k: int = 10,
     max_context_tokens: int = 768,
     prompt_template: str = "Context: {context}\nQuestion: {query}\nAnswer:",
-    random_seed: int = 42
+    random_seed: int = 42,
+    prompt_renderer=None
 ) -> list[dict]:
     """
     Assembles prompt contexts for the full dataset.
@@ -144,6 +151,7 @@ def assemble_context_dataset(
         max_context_tokens : Token budget for the prompt context.
         prompt_template    : Format string with {context} and {query} placeholders.
         random_seed        : Seed for mode='random'.
+        prompt_renderer    : Optional render(context, query) -> prompt (see assemble_context).
 
     Returns:
         List of context dicts, one per query, in the same order as pool.
@@ -171,7 +179,8 @@ def assemble_context_dataset(
             top_k=top_k,
             max_context_tokens=max_context_tokens,
             prompt_template=prompt_template,
-            random_seed=random_seed
+            random_seed=random_seed,
+            prompt_renderer=prompt_renderer
         ))
 
     return contexts

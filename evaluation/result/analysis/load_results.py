@@ -1,19 +1,22 @@
 """
 Loads every final result file under evaluation/result/ into two tidy per-query tables.
 
-    generation : one row per (dataset, condition, k, query)
+    generation : one row per (dataset, generator, condition, k, query)
                  metrics (EM, F1, ROUGE, BERTScore), prompt / generated tokens, generation time
     reranker   : one row per (dataset, reranker, threshold, query)
                  ranking metrics (MAP, MRR, NDCG/P/R/F1@k), reranker time / input tokens, n_candidates
 
 They join on (dataset, reranker, query_id). `condition` names the context source:
 none / full / random / gold, or the reranker's short name (MedCPT, MedCPT-FT, MiniLM-L6, bge-m3)
-for reranked runs.
+for reranked runs. `generator` is the generator's short name (BioMedLM, MedGemma-4B, Qwen2.5-3B,
+Qwen2.5-7B, see GENERATOR_SHORT).
 
 Usage (from a notebook in this folder):
 
     from load_results import load_generation, load_reranker, load_sources
-    gen = load_generation()        # cached after the first call
+    gen = load_generation()        # BioMedLM only (default), cached after the first call
+    gen = load_generation(generator=None)          # every generator
+    gen = load_generation(generator="Qwen2.5-7B")  # one generator (or a list of them)
     rr  = load_reranker()
     src = load_sources()           # which file each block of rows comes from + check results
 
@@ -62,7 +65,16 @@ RERANKER_SHORT = {
     "BAAI/bge-reranker-v2-m3": "bge-m3",
 }
 
+# generator model name (generationMetadata.modelGenName) -> short name (same as models/generators.py)
+GENERATOR_SHORT = {
+    "stanford-crfm/BioMedLM": "BioMedLM",
+    "google/medgemma-4b-it": "MedGemma-4B",
+    "Qwen/Qwen2.5-3B-Instruct": "Qwen2.5-3B",
+    "Qwen/Qwen2.5-7B-Instruct": "Qwen2.5-7B",
+}
+
 TEXT_FIELDS = ["query", "generated", "answer"]
+GEN_KEYS = ["dataset", "generator", "condition", "k", "random_seed", "query_id"]  # one generation row
 NON_METRIC_FIELDS = {"id", "query", "prompt", "generated", "answer"}
 CHECK_TOLERANCE = 1e-6
 
@@ -75,6 +87,12 @@ def _short_reranker(name):
     if name not in RERANKER_SHORT:
         print(f"[load_results] unknown reranker '{name}', using its own name (add it to RERANKER_SHORT)")
     return RERANKER_SHORT.get(name, name)
+
+
+def _short_generator(name):
+    if name not in GENERATOR_SHORT:
+        print(f"[load_results] unknown generator '{name}', using its own name (add it to GENERATOR_SHORT)")
+    return GENERATOR_SHORT.get(name, name)
 
 
 def _result_files(dataset, kind):
@@ -97,6 +115,7 @@ def _fingerprint():
                 st = path.stat()
                 h.update(f"{path}|{st.st_size}|{st.st_mtime_ns}\n".encode())
     h.update(json.dumps(RERANKER_SHORT, sort_keys=True).encode())
+    h.update(json.dumps(GENERATOR_SHORT, sort_keys=True).encode())
     return h.hexdigest()
 
 
@@ -141,6 +160,7 @@ def _scan_generation():
                 "kind": "generation",
                 "path": path,
                 "dataset": dataset,
+                "generator": _short_generator(gm.get("modelGenName")),
                 "mode": mode,
                 "reranker": reranker,
                 "condition": reranker if mode == "reranked" else mode,
@@ -167,7 +187,7 @@ def _load_generation_file(entry, text):
         for col in TEXT_FIELDS:  # gold answers can be lists: store everything as plain text
             df[col] = df[col].map(lambda v: v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
 
-    for col in reversed(("dataset", "condition", "mode", "reranker", "k", "random_seed")):
+    for col in reversed(("dataset", "generator", "condition", "mode", "reranker", "k", "random_seed")):
         df.insert(0, col, entry[col])
     return df, max_diff
 
@@ -248,12 +268,12 @@ def build(force=False, text=True):
 
     gen_entries, gen_skipped = _scan_generation()
     rr_entries, rr_skipped = _scan_reranker()
-    gen_entries, gen_dups = _keep_latest(gen_entries, ["dataset", "condition", "k", "random_seed"])
+    gen_entries, gen_dups = _keep_latest(gen_entries, ["dataset", "generator", "condition", "k", "random_seed"])
     rr_entries, rr_dups = _keep_latest(rr_entries, ["dataset", "reranker", "threshold"])
 
     sources = []
     gen_parts = []
-    for e in sorted(gen_entries, key=lambda e: (e["dataset"], str(e["condition"]), e["k"])):
+    for e in sorted(gen_entries, key=lambda e: (e["dataset"], e["generator"], str(e["condition"]), e["k"])):
         df, max_diff = _load_generation_file(e, text=True)
         gen_parts.append(df)
         sources.append({**_source_row(e), "n_rows": len(df), "check_max_abs_diff": max_diff})
@@ -278,12 +298,12 @@ def build(force=False, text=True):
     generation = pd.concat(gen_parts, ignore_index=True)
     reranker = pd.concat(rr_parts, ignore_index=True)
     for name, df in (("generation", generation), ("reranker", reranker)):
-        dup = df.duplicated([c for c in ("dataset", "condition", "reranker", "k", "random_seed", "threshold", "query_id") if c in df.columns]).sum()
+        dup = df.duplicated([c for c in ("dataset", "generator", "condition", "reranker", "k", "random_seed", "threshold", "query_id") if c in df.columns]).sum()
         if dup:
             raise ValueError(f"{name}: {dup} duplicated rows")
 
     generation.drop(columns=TEXT_FIELDS).to_parquet(CACHE_DIR / "generation.parquet", index=False)
-    generation[["dataset", "condition", "k", "random_seed", "query_id"] + TEXT_FIELDS].to_parquet(
+    generation[GEN_KEYS + TEXT_FIELDS].to_parquet(
         CACHE_DIR / "generation_text.parquet", index=False)
     reranker.to_parquet(CACHE_DIR / "reranker.parquet", index=False)
     sources.to_csv(CACHE_DIR / "sources.csv", index=False)
@@ -299,7 +319,7 @@ def build(force=False, text=True):
 def _source_row(e):
     return {
         "kind": e["kind"], "path": str(e["path"].relative_to(RESULT_DIR)), "dataset": e["dataset"],
-        "condition": e["condition"], "k": e.get("k"), "threshold": e.get("threshold"),
+        "generator": e.get("generator"), "condition": e["condition"], "k": e.get("k"), "threshold": e.get("threshold"),
     }
 
 
@@ -309,13 +329,20 @@ def _ensure_cache():
         build(force=True)
 
 
-def load_generation(text=False):
-    """Per-query generation table. text=True adds the query, generated and gold answer."""
+def load_generation(text=False, generator="BioMedLM"):
+    """
+    Per-query generation table. text=True adds the query, generated and gold answer.
+    generator: short name or list of short names to keep (default BioMedLM, so that analyses
+    written for BioMedLM alone are not mixed with other generators); None = every generator.
+    """
     _ensure_cache()
     df = pd.read_parquet(CACHE_DIR / "generation.parquet")
+    if generator is not None:
+        keep = [generator] if isinstance(generator, str) else list(generator)
+        df = df[df["generator"].isin(keep)].reset_index(drop=True)
     if text:
         txt = pd.read_parquet(CACHE_DIR / "generation_text.parquet")
-        df = df.merge(txt, on=["dataset", "condition", "k", "random_seed", "query_id"], how="left")
+        df = df.merge(txt, on=GEN_KEYS, how="left")
     return df
 
 

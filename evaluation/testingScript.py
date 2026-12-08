@@ -3,6 +3,8 @@ sys.path.append('../')
 # so that it sits at the root of the program. 
 
 from models.load_reranker import load_reranker, load_genLM
+from models.generators import (generator_profile, chat_renderer, SYSTEM_PROMPT, SYSTEM_PROMPT_NO_CONTEXT,
+                               USER_TEMPLATE, USER_TEMPLATE_NO_CONTEXT, ANSWER_INSTRUCTION)
 from saveResult import save_results_reranker, save_result_generation
 from inference.rerank import rerank, evaluate_reranker_dataset
 from inference.generate import generate_dataset_batch, evaluate_generation_dataset
@@ -197,6 +199,17 @@ BATCH_SIZE_GEN = int(os.environ["BATCH_SIZE_GEN"]) if os.environ.get("BATCH_SIZE
 BERTSCORE_MODEL_ROBERTA = str(os.environ["BERTSCORE_MODEL_ROBERTA"]) if os.environ.get("BERTSCORE_MODEL_ROBERTA") else "roberta-large"
 BERTSCORE_MODEL_BIOMEDICAL = str(os.environ["BERTSCORE_MODEL_BIOMEDICAL"]) if os.environ.get("BERTSCORE_MODEL_BIOMEDICAL") else "microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract"
 OUTPUT_DIR_GEN = str(os.environ["OUTPUT_DIR_GEN"]) if os.environ.get("OUTPUT_DIR_GEN") else "result/TestOraclePubMedQA"
+# Instruction-tuned generators (see models/generators.py): chat-formatted prompt, bfloat16 weights.
+# Defaults come from the generator's profile; BioMedLM keeps the plain prompt above and float16.
+GEN_PROFILE = generator_profile(MODEL_NAME_GEN)
+USE_CHAT_TEMPLATE = env_bool("USE_CHAT_TEMPLATE", GEN_PROFILE["chat"])
+GEN_DTYPE = str(os.environ["GEN_DTYPE"]) if os.environ.get("GEN_DTYPE") else GEN_PROFILE["dtype"]
+# Chat prompts: system message (instructions) + user message (context and question).
+# PROMPT_TEMPLATE / PROMPT_TEMPLATE_NO_CONTEXT are not used in chat mode.
+CHAT_SYSTEM_PROMPT = os.environ.get("CHAT_SYSTEM_PROMPT") or SYSTEM_PROMPT
+CHAT_SYSTEM_PROMPT_NO_CONTEXT = os.environ.get("CHAT_SYSTEM_PROMPT_NO_CONTEXT") or SYSTEM_PROMPT_NO_CONTEXT
+CHAT_USER_TEMPLATE = os.environ.get("CHAT_USER_TEMPLATE") or USER_TEMPLATE
+CHAT_USER_TEMPLATE_NO_CONTEXT = os.environ.get("CHAT_USER_TEMPLATE_NO_CONTEXT") or USER_TEMPLATE_NO_CONTEXT
 
 print(MODEL_NAME_GEN)
 print(MODE_CONTEXT_ASSEMBLING)
@@ -210,6 +223,13 @@ print(BATCH_SIZE_GEN)
 print(BERTSCORE_MODEL_ROBERTA)
 print(BERTSCORE_MODEL_BIOMEDICAL)
 print(OUTPUT_DIR_GEN)
+print(f"{USE_CHAT_TEMPLATE=}")
+print(f"{GEN_DTYPE=}")
+if USE_CHAT_TEMPLATE:
+    print(f"{CHAT_SYSTEM_PROMPT=}")
+    print(f"{CHAT_SYSTEM_PROMPT_NO_CONTEXT=}")
+    print(f"{CHAT_USER_TEMPLATE=}")
+    print(f"{CHAT_USER_TEMPLATE_NO_CONTEXT=}")
 
 modelGenName = MODEL_NAME_GEN 
 # default stanford-crfm/BioMedLM
@@ -228,7 +248,15 @@ bertscoreModelRoberta = BERTSCORE_MODEL_ROBERTA
 bertscoreModelBiomedical = BERTSCORE_MODEL_BIOMEDICAL
 outputDirGen = OUTPUT_DIR_GEN
 
-modelGen, tokenGen = load_genLM(model_path_or_name=modelGenName)
+modelGen, tokenGen = load_genLM(model_path_or_name=modelGenName, torch_dtype=getattr(torch, GEN_DTYPE))
+
+promptRenderer = None  # plain prompt_template.format (BioMedLM)
+systemPrompt = None
+if USE_CHAT_TEMPLATE:
+    systemPrompt = CHAT_SYSTEM_PROMPT_NO_CONTEXT if modeContextAssembling == "none" else CHAT_SYSTEM_PROMPT
+    promptTemplate = CHAT_USER_TEMPLATE_NO_CONTEXT if modeContextAssembling == "none" else CHAT_USER_TEMPLATE
+    promptRenderer = chat_renderer(tokenGen, systemPrompt, promptTemplate)
+    print("Example prompt:\n" + promptRenderer("<context>", "<question>"))
 
 if modeContextAssembling in TOP_K_MODES:
     top_k_values_to_test = [1,2,3,5] # this is for the number of sentence to include
@@ -246,7 +274,8 @@ for top_k in top_k_values_to_test:
         top_k=top_k,
         max_context_tokens=maxContextToken,
         prompt_template=promptTemplate,
-        random_seed=RANDOM_SEED
+        random_seed=RANDOM_SEED,
+        prompt_renderer=promptRenderer
     )
 
     generated_sets = generate_dataset_batch(
@@ -256,7 +285,8 @@ for top_k in top_k_values_to_test:
         max_new_tokens=maxNewToken,
         repetition_penalty=repetitionPenalty,
         use_newline_stop=useNewlineStop,
-        batch_size=batchSizeGen
+        batch_size=batchSizeGen,
+        add_special_tokens=not USE_CHAT_TEMPLATE  # the chat template already adds them
     )
 
     per_query_results, averaged = evaluate_generation_dataset(
@@ -276,8 +306,15 @@ for top_k in top_k_values_to_test:
         "bertscore_model_roberta": bertscoreModelRoberta,
         "bertscore_model_biomedical": bertscoreModelBiomedical,
         "use_newline_stop": useNewlineStop,
-        "batch_size": batchSizeGen
+        "batch_size": batchSizeGen,
+        "gen_dtype": GEN_DTYPE,
+        "use_chat_template": USE_CHAT_TEMPLATE,
     }
+    if USE_CHAT_TEMPLATE:
+        # prompt_template above is then the user message; the system message holds the instructions.
+        # answer_instruction is the part of it that score_decisions.py swaps for a yes/no instruction.
+        generationMetadata["system_prompt"] = systemPrompt
+        generationMetadata["answer_instruction"] = ANSWER_INSTRUCTION
     if modeContextAssembling == "random":
         generationMetadata["random_seed"] = RANDOM_SEED
 

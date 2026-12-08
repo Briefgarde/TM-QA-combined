@@ -26,7 +26,9 @@
 #SBATCH --output=/home/users/v/vollert/TM-QA-combined/logs/%x_%j.out
 #SBATCH --error=/home/users/v/vollert/TM-QA-combined/logs/%x_%j.err
 
-REPO_DIR="/home/users/v/vollert/TM-QA-combined"
+# Overridable so that a git worktree of another branch can run its own code (logs still go to
+# the main logs/ folder, see the --output / --error lines above).
+REPO_DIR="${REPO_DIR:-/home/users/v/vollert/TM-QA-combined}"
 PYTHON_BIN="/home/users/v/vollert/.conda/envs/tmqa/bin/python"
 
 # ============================================================
@@ -57,6 +59,11 @@ export OUTPUT_DIR_RERANKER_RESULT="${OUTPUT_DIR_RERANKER_RESULT:-result/${DATASE
 
 # ---------- Generation ----------
 export MODEL_NAME_GEN="${MODEL_NAME_GEN:-stanford-crfm/BioMedLM}"
+# Instruction-tuned generators (models/generators.py): chat template + bfloat16 by default.
+# Empty = the generator's default. The chat prompts (CHAT_SYSTEM_PROMPT, CHAT_USER_TEMPLATE, and
+# their _NO_CONTEXT versions) default to models/generators.py; PROMPT_TEMPLATE is unused in chat mode.
+export USE_CHAT_TEMPLATE="${USE_CHAT_TEMPLATE:-}"
+export GEN_DTYPE="${GEN_DTYPE:-}"
 export MODE_CONTEXT_ASSEMBLING="${MODE_CONTEXT_ASSEMBLING:-reranked}"  # reranked | full | gold | random | none (see below)
 #   reranked: reranker top-k (k=1,2,3,5)      full: all candidates, abstract order
 #   gold:     top-k by gold relevance_score (BioASQ only, upper bound for a reranker)
@@ -93,6 +100,7 @@ echo "GPU:       $CUDA_VISIBLE_DEVICES"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
 echo "----- Configuration -----"
+echo "REPO_DIR:                   $REPO_DIR (branch $(git -C "$REPO_DIR" rev-parse --abbrev-ref HEAD) @ $(git -C "$REPO_DIR" rev-parse --short HEAD))"
 echo "DEBUG_N:                    ${DEBUG_N:-None (full run)}"
 echo "START_IDX:                  ${START_IDX:-0}"
 echo "END_IDX:                    ${END_IDX:-end of pool}"
@@ -104,6 +112,8 @@ echo "MODEL_NAME_RERANKER:        $MODEL_NAME_RERANKER"
 echo "TEST_RERANKER:              $TEST_RERANKER"
 echo "OUTPUT_DIR_RERANKER_RESULT: $OUTPUT_DIR_RERANKER_RESULT"
 echo "MODEL_NAME_GEN:             $MODEL_NAME_GEN"
+echo "USE_CHAT_TEMPLATE:          ${USE_CHAT_TEMPLATE:-generator default}"
+echo "GEN_DTYPE:                  ${GEN_DTYPE:-generator default}"
 echo "MODE_CONTEXT_ASSEMBLING:    $MODE_CONTEXT_ASSEMBLING"
 echo "RANDOM_SEED:                $RANDOM_SEED"
 echo "MAX_NEW_TOKEN:              $MAX_NEW_TOKEN"
