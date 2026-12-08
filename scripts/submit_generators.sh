@@ -12,7 +12,8 @@
 #   MAX_CONTEXT_TOKEN=8192 (prompt budget 8192 - 256: every PubMedQA 'full' context fits, ~90% of
 #   BioASQ ones; BioMedLM only had 1024 - 256), MAX_NEW_TOKEN=256, REPETITION_PENALTY=1.0
 #   (the penalty also applies to the prompt tokens, i.e. it discourages copying from the context),
-#   USE_NEWLINE_STOP=false (the models end their turn themselves), BATCH_SIZE_GEN=8.
+#   USE_NEWLINE_STOP=false (the models end their turn themselves), BATCH_SIZE_GEN=8 (4 in mode full:
+#   prompts up to ~8k tokens, Qwen2.5-7B ran out of memory at 8 on a 24 GB GPU).
 #
 # Output (relative to evaluation/):  result/<dataset>/generation/<generator>/<condition>/
 #   <condition> = none | full | random | gold | reranked_<reranker>
@@ -102,7 +103,8 @@ MAX_NEW_TOKEN=256,\
 MAX_CONTEXT_TOKEN=8192,\
 REPETITION_PENALTY=1.0,\
 USE_NEWLINE_STOP=false,\
-BATCH_SIZE_GEN=8,\
+BATCH_SIZE_GEN=$( [ "$mode" = full ] && echo 4 || echo 8 ),\
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,\
 OUTPUT_DIR_GEN=result/${dataset}/generation/${gshort}/${cond}"
         scripts/run_testing_pipeline.sh)
     if [ -n "$DRY_RUN" ]; then

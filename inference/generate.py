@@ -345,6 +345,13 @@ def generate_dataset_batch(
     """
     original_padding_side = tokenizer.padding_side
 
+    # Truncation limit: some tokenizers report a placeholder model_max_length (MedGemma: 1e30, which
+    # overflows the tokenizer backend); cap it at the model's context length. Prompts are already
+    # built within the MAX_CONTEXT_TOKEN budget, so this never truncates in practice.
+    text_cfg = model.config.get_text_config()
+    model_len = getattr(text_cfg, "n_positions", None) or getattr(text_cfg, "max_position_embeddings", None)
+    max_length = min(tokenizer.model_max_length, model_len) if model_len else tokenizer.model_max_length
+
     # Tokens that can end a row: the pad token (filled in after a row has finished) and every
     # end-of-sequence id of the model (instruction-tuned models stop on an end-of-turn token,
     # e.g. <|im_end|> for Qwen, <end_of_turn> for Gemma, which differ from tokenizer.eos_token).
@@ -381,7 +388,7 @@ def generate_dataset_batch(
             return_tensors='pt',
             padding=True,
             truncation=True,
-            max_length=tokenizer.model_max_length,
+            max_length=max_length,
             add_special_tokens=add_special_tokens,
         ).to(model.device)
 
