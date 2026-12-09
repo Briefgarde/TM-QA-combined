@@ -26,6 +26,7 @@ format as a normal result file (plus a "merged_from" list in its metadata).
 import sys
 sys.path.append('../')
 
+from saveResult import _model_slug  # same file names as testingScript.py (no hidden '.._' names)
 import argparse
 import json
 from collections import defaultdict
@@ -124,9 +125,9 @@ def merged_filename(kind: str, payload: dict) -> str:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     if kind == "generation":
         gen = meta["generationMetadata"]
-        model_slug = gen["modelGenName"].replace("/", "_")
+        model_slug = _model_slug(gen["modelGenName"])
         return f"{model_slug}_top{gen['topk']}_{gen['modeContextAssembling']}_{meta['split']}_merged_{timestamp}.json"
-    model_slug = meta["model"].replace("/", "_")
+    model_slug = _model_slug(meta["model"])
     return f"{model_slug}_merged_{timestamp}_thresh{meta['threshold']}.json"
 
 
