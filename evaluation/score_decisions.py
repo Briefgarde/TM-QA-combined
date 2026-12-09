@@ -114,8 +114,22 @@ def option_variants(options, chat):
     return [[" " + o] for o in options]
 
 
+def _batches(jobs, batch_size, max_batch_tokens):
+    """Consecutive batches of at most batch_size sequences and batch_size x longest <= max_batch_tokens
+    (jobs are sorted by length, so long prompts, e.g. 'full' contexts, go in smaller batches)."""
+    batch = []
+    for job in jobs:
+        width = max([len(job[2])] + [len(j[2]) for j in batch])
+        if batch and (len(batch) >= batch_size or width * (len(batch) + 1) > max_batch_tokens):
+            yield batch
+            batch = []
+        batch.append(job)
+    if batch:
+        yield batch
+
+
 @torch.no_grad()
-def score_options(model, tokenizer, prompts, variants, batch_size=8):
+def score_options(model, tokenizer, prompts, variants, batch_size=8, max_batch_tokens=32768):
     """
     log P(option | prompt) for every prompt and option, summed over the option's tokens.
     variants: one list of strings per option (option_variants); the probabilities of the strings
@@ -124,16 +138,27 @@ def score_options(model, tokenizer, prompts, variants, batch_size=8):
     Sequences are right-padded: with causal attention, padding after a sequence does not change
     the scores of its own tokens, and position ids stay 0..len-1 for the real tokens.
     Only the hidden states that predict option tokens go through the LM head (saves memory).
+
+    Fast path: if every option string is a single token (true for the chat models' "Yes" / "yes"
+    / "No" / ..., not for BioMedLM's " yes"), each prompt is run once and all the strings are
+    read from the same next-token distribution (same values, 4-6x fewer forward passes).
+    Otherwise one sequence per (prompt, string).
     """
     device = next(model.parameters()).device
     strings = [(j, v) for j, vs in enumerate(variants) for v in vs]  # (option index, string)
     string_ids = [tokenizer.encode(v, add_special_tokens=False) for _, v in strings]
+    single_token = all(len(ids) == 1 for ids in string_ids)
     cfg = model.config.get_text_config()  # multimodal models (MedGemma) keep it in text_config
     max_len = getattr(cfg, "n_positions", None) or getattr(cfg, "max_position_embeddings", 1024)
 
-    jobs = []  # (prompt index, string index, token ids, n prompt tokens)
+    jobs = []  # (prompt index, string index or None (fast path), token ids, n prompt tokens)
     for i, p in enumerate(prompts):
         p_ids = tokenizer.encode(p, add_special_tokens=False)
+        if single_token:
+            if len(p_ids) + 1 > max_len:
+                raise ValueError(f"prompt {i} = {len(p_ids)} tokens, + 1 > {max_len}")
+            jobs.append((i, None, p_ids, len(p_ids)))
+            continue
         for s_idx, o_ids in enumerate(string_ids):
             ids = p_ids + o_ids
             if len(ids) > max_len:
@@ -143,9 +168,9 @@ def score_options(model, tokenizer, prompts, variants, batch_size=8):
 
     base, head = model.base_model, model.get_output_embeddings()
     pad_id = tokenizer.pad_token_id
+    first_tokens = torch.tensor([ids[0] for ids in string_ids], device=device)
     per_string = np.zeros((len(prompts), len(strings)))
-    for start in range(0, len(jobs), batch_size):
-        batch = jobs[start:start + batch_size]
+    for batch in _batches(jobs, batch_size, max_batch_tokens):
         width = max(len(ids) for _, _, ids, _ in batch)
         input_ids = torch.full((len(batch), width), pad_id, dtype=torch.long)
         mask = torch.zeros((len(batch), width), dtype=torch.long)
@@ -154,6 +179,11 @@ def score_options(model, tokenizer, prompts, variants, batch_size=8):
             mask[r, :len(ids)] = 1
         hidden = base(input_ids=input_ids.to(device), attention_mask=mask.to(device)).last_hidden_state
         for r, (i, j, ids, n_p) in enumerate(batch):
+            if j is None:
+                # fast path: the last prompt position predicts the (single) option token
+                logp = torch.log_softmax(head(hidden[r, n_p - 1]).float(), dim=-1)
+                per_string[i] = logp[first_tokens].cpu().numpy()
+                continue
             # hidden state at position t predicts token t+1: positions n_p-1 .. len-2 predict the option
             pos = torch.arange(n_p - 1, len(ids) - 1, device=device)
             logits = head(hidden[r, pos]).float()
@@ -186,7 +216,7 @@ def decision_metrics(labels, pred, p, options):
     }
 
 
-def score_run(gen_path, model, tokenizer, out_path, debug_n=None, batch_size=8):
+def score_run(gen_path, model, tokenizer, out_path, debug_n=None, batch_size=8, max_batch_tokens=32768):
     with open(gen_path, encoding="utf-8") as f:
         run = json.load(f)
     meta = run["metadata"]
@@ -210,7 +240,7 @@ def score_run(gen_path, model, tokenizer, out_path, debug_n=None, batch_size=8):
         raise ValueError(f"no labelled query in {gen_path}")
 
     prompts = [to_decision(q["prompt"]) for q in queries]
-    logp = score_options(model, tokenizer, prompts, variants, batch_size)
+    logp = score_options(model, tokenizer, prompts, variants, batch_size, max_batch_tokens)
     p_raw = normalise(logp)
 
     # contextual calibration: same template, content-free question (and context)
@@ -278,6 +308,8 @@ def main():
     parser.add_argument("--ks", nargs="+", type=int, default=None, help="default: all (0 = none / full)")
     parser.add_argument("--debug-n", type=int, default=None, help="labelled queries per run; output to result/debug/")
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--max-batch-tokens", type=int, default=32768,
+                        help="cap on batch size x longest sequence (long 'full' prompts go in smaller batches)")
     parser.add_argument("--generator", default="BioMedLM", choices=sorted(SHORT_TO_NAME),
                         help="score the runs of this generator, with this generator")
     parser.add_argument("--dtype", default="float32", choices=["float32", "bfloat16", "float16"],
@@ -309,7 +341,7 @@ def main():
         if out_path.exists() and not args.force:
             print(f"skip (exists): {out_rel}")
             continue
-        m = score_run(gen_path, model, tokenizer, out_path, args.debug_n, args.batch_size)
+        m = score_run(gen_path, model, tokenizer, out_path, args.debug_n, args.batch_size, args.max_batch_tokens)
         print(f"{r['dataset']:20s} {args.generator:12s} {str(r['condition']):10s} k={int(r['k'])}  n={m['n_queries']:4d}  "
               f"acc raw {m['raw']['accuracy']:.3f} / cal {m['calibrated']['accuracy']:.3f}  "
               f"macroF1 raw {m['raw']['macro_f1']:.3f} / cal {m['calibrated']['macro_f1']:.3f}  "
