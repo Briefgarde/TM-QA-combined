@@ -1,23 +1,30 @@
 """
-Loads every final result file under evaluation/result/ into two tidy per-query tables.
+Loads every final result file under evaluation/result/ into three tidy per-query tables.
 
     generation : one row per (dataset, generator, condition, k, query)
                  metrics (EM, F1, ROUGE, BERTScore), prompt / generated tokens, generation time
     reranker   : one row per (dataset, reranker, threshold, query)
                  ranking metrics (MAP, MRR, NDCG/P/R/F1@k), reranker time / input tokens, n_candidates
+    decision   : one row per (dataset, generator, condition, k, query) for the questions with a yes/no(/maybe)
+                 label (evaluation/score_decisions.py): label, raw and calibrated prediction, correct or not,
+                 probability of the correct label, option mass, probability of each option
 
-They join on (dataset, reranker, query_id). `condition` names the context source:
+generation and reranker join on (dataset, reranker, query_id). decision has the same keys as generation
+(GEN_KEYS): gen.merge(dec, on=GEN_KEYS, how="left") adds the decision columns to the generation rows
+(NaN for the questions without a yes/no label, e.g. the BioASQ factoid / list / summary questions). `condition` names the context source:
 none / full / random / gold, or the reranker's short name (MedCPT, MedCPT-FT, MiniLM-L6, bge-m3)
 for reranked runs. `generator` is the generator's short name (BioMedLM, MedGemma-4B, Qwen2.5-3B,
 Qwen2.5-7B, see GENERATOR_SHORT).
 
 Usage (from a notebook in this folder):
 
-    from load_results import load_generation, load_reranker, load_sources
+    from load_results import load_generation, load_reranker, load_decision, load_sources, GEN_KEYS
     gen = load_generation()        # BioMedLM only (default), cached after the first call
     gen = load_generation(generator=None)          # every generator
     gen = load_generation(generator="Qwen2.5-7B")  # one generator (or a list of them)
     rr  = load_reranker()
+    dec = load_decision()          # same generator filter as load_generation
+    both = gen.merge(dec, on=GEN_KEYS, how="left")
     src = load_sources()           # which file each block of rows comes from + check results
 
 Build / refresh the cache from the command line (reads ~2 GB of JSON, better on a compute node):
@@ -33,10 +40,13 @@ Which files are used, and which are skipped:
     and the reranked B0 jobs), the most recent one is kept and the other is listed in the sources
     table as a duplicate
   - text fields (query, generated answer, gold answer) are only kept with load_generation(text=True)
+  - a decision file is only used if the generation file it was scored from is the one loaded (otherwise
+    it is listed as stale: its run was regenerated since and needs rescoring)
 
 Checks: for every file, the mean of the loaded per-query values must equal the averages stored
 in the file itself (generation: `averaged_metrics`; reranker: `metrics`, recomputed per query with
-inference.rerank.evaluate_reranker). The max absolute difference is stored in the sources table,
+inference.rerank.evaluate_reranker; decision: accuracy, mean probability of the correct label and mean
+option mass under `metrics`). The max absolute difference is stored in the sources table,
 and loading fails if it exceeds 1e-6.
 """
 import sys
@@ -110,7 +120,7 @@ def _fingerprint():
     """Hash of every candidate result file (path, size, mtime): the cache is rebuilt when it changes."""
     h = hashlib.sha256()
     for dataset in DATASETS:
-        for kind in ("generation", "reranker"):
+        for kind in ("generation", "reranker", "decision"):
             for path in _result_files(dataset, kind):
                 st = path.stat()
                 h.update(f"{path}|{st.st_size}|{st.st_mtime_ns}\n".encode())
@@ -255,6 +265,75 @@ def _load_reranker_file(entry):
     return df, max_diff
 
 
+# ----------------------------------------------------------------------------- decision
+
+def _scan_decision(loaded_generation_paths):
+    """Decision files whose source generation file is loaded; the others are returned as stale."""
+    entries, stale = [], []
+    for dataset in DATASETS:
+        for path in _result_files(dataset, "decision"):
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            meta = data["metadata"]
+            dm = meta["decisionMetadata"]
+            if dm.get("debug_n"):
+                stale.append({"path": str(path.relative_to(RESULT_DIR)), "reason": "debug run"})
+                continue
+            if dm["source_generation_file"] not in loaded_generation_paths:
+                stale.append({"path": str(path.relative_to(RESULT_DIR)),
+                              "reason": f"source generation file not loaded: {dm['source_generation_file']}"})
+                continue
+            gm = meta["generationMetadata"]
+            mode = gm.get("modeContextAssembling")
+            reranker = _short_reranker(meta["rerankingMetadata"].get("modelReranker")) if mode == "reranked" else None
+            entries.append({
+                "kind": "decision",
+                "path": path,
+                "dataset": dataset,
+                "generator": _short_generator(gm.get("modelGenName")),
+                "mode": mode,
+                "reranker": reranker,
+                "condition": reranker if mode == "reranked" else mode,
+                "k": int(gm.get("topk") or 0),
+                "random_seed": gm.get("random_seed"),
+                "timestamp": dm["timestamp"],
+            })
+    return entries, stale
+
+
+def _load_decision_file(entry):
+    with open(entry["path"], encoding="utf-8") as f:
+        data = json.load(f)
+    options = data["metadata"]["decisionMetadata"]["options"]
+    rows = []
+    for q in data["per_query_results"]:
+        row = {
+            "query_id": q["id"], "label": q["label"],
+            "pred_raw": q["pred_raw"], "pred_cal": q["pred_cal"],
+            "correct_raw": float(q["pred_raw"] == q["label"]), "correct_cal": float(q["pred_cal"] == q["label"]),
+            "p_correct_raw": q["p_raw"][q["label"]], "p_correct_cal": q["p_cal"][q["label"]],
+            "option_mass": q["option_mass"],
+        }
+        for o in options:
+            row[f"p_raw_{o}"] = q["p_raw"][o]
+            row[f"p_cal_{o}"] = q["p_cal"][o]
+        rows.append(row)
+    df = pd.DataFrame(rows)
+
+    # check: per-query values reproduce the stored metrics
+    m = data["metrics"]
+    diffs = [
+        abs(df["correct_raw"].mean() - m["raw"]["accuracy"]),
+        abs(df["correct_cal"].mean() - m["calibrated"]["accuracy"]),
+        abs(df["p_correct_raw"].mean() - m["raw"]["mean_p_correct"]),
+        abs(df["p_correct_cal"].mean() - m["calibrated"]["mean_p_correct"]),
+        abs(df["option_mass"].mean() - m["mean_option_mass"]),
+    ]
+    for col in reversed(("dataset", "generator", "condition", "mode", "reranker", "k", "random_seed")):
+        df.insert(0, col, entry[col])
+    return df, max(diffs)
+
+
 # ----------------------------------------------------------------------------- build / cache
 
 def build(force=False, text=True):
@@ -277,17 +356,28 @@ def build(force=False, text=True):
         df, max_diff = _load_generation_file(e, text=True)
         gen_parts.append(df)
         sources.append({**_source_row(e), "n_rows": len(df), "check_max_abs_diff": max_diff})
+    loaded_gen_paths = {str(e["path"].relative_to(RESULT_DIR)) for e in gen_entries}
+    dec_entries, dec_stale = _scan_decision(loaded_gen_paths)
+    dec_entries, dec_dups = _keep_latest(dec_entries, ["dataset", "generator", "condition", "k", "random_seed"])
+    dec_parts = []
+    for e in sorted(dec_entries, key=lambda e: (e["dataset"], e["generator"], str(e["condition"]), e["k"])):
+        df, max_diff = _load_decision_file(e)
+        dec_parts.append(df)
+        sources.append({**_source_row(e), "n_rows": len(df), "check_max_abs_diff": max_diff})
+
     rr_parts = []
     for e in sorted(rr_entries, key=lambda e: (e["dataset"], e["reranker"], e["threshold"])):
         df, max_diff = _load_reranker_file(e)
         rr_parts.append(df)
         sources.append({**_source_row(e), "n_rows": len(df), "check_max_abs_diff": max_diff})
-    for e in gen_dups + rr_dups:
+    for e in gen_dups + rr_dups + dec_dups:
         sources.append({**_source_row(e), "status": "duplicate (older, not loaded)"})
     for s in gen_skipped:
         sources.append({"kind": "generation", **s, "status": "skipped"})
     for s in rr_skipped:
         sources.append({"kind": "reranker", **s, "status": "skipped"})
+    for s in dec_stale:
+        sources.append({"kind": "decision", **s, "status": "stale (not loaded)"})
 
     sources = pd.DataFrame(sources)
     sources["status"] = sources["status"].fillna("loaded") if "status" in sources else "loaded"
@@ -297,7 +387,8 @@ def build(force=False, text=True):
 
     generation = pd.concat(gen_parts, ignore_index=True)
     reranker = pd.concat(rr_parts, ignore_index=True)
-    for name, df in (("generation", generation), ("reranker", reranker)):
+    decision = pd.concat(dec_parts, ignore_index=True) if dec_parts else pd.DataFrame(columns=GEN_KEYS)
+    for name, df in (("generation", generation), ("reranker", reranker), ("decision", decision)):
         dup = df.duplicated([c for c in ("dataset", "generator", "condition", "reranker", "k", "random_seed", "threshold", "query_id") if c in df.columns]).sum()
         if dup:
             raise ValueError(f"{name}: {dup} duplicated rows")
@@ -306,11 +397,13 @@ def build(force=False, text=True):
     generation[GEN_KEYS + TEXT_FIELDS].to_parquet(
         CACHE_DIR / "generation_text.parquet", index=False)
     reranker.to_parquet(CACHE_DIR / "reranker.parquet", index=False)
+    decision.to_parquet(CACHE_DIR / "decision.parquet", index=False)
     sources.to_csv(CACHE_DIR / "sources.csv", index=False)
     fp_path.write_text(fingerprint)
 
     print(f"[load_results] generation: {len(generation)} rows from {len(gen_parts)} files")
     print(f"[load_results] reranker:   {len(reranker)} rows from {len(rr_parts)} files")
+    print(f"[load_results] decision:   {len(decision)} rows from {len(dec_parts)} files ({len(dec_stale)} stale)")
     print(f"[load_results] skipped {len(gen_skipped) + len(rr_skipped)} partial files, "
           f"{len(gen_dups) + len(rr_dups)} duplicates; all checks passed")
     return generation if text else generation.drop(columns=TEXT_FIELDS), reranker, sources
@@ -336,14 +429,28 @@ def load_generation(text=False, generator="BioMedLM"):
     written for BioMedLM alone are not mixed with other generators); None = every generator.
     """
     _ensure_cache()
-    df = pd.read_parquet(CACHE_DIR / "generation.parquet")
-    if generator is not None:
-        keep = [generator] if isinstance(generator, str) else list(generator)
-        df = df[df["generator"].isin(keep)].reset_index(drop=True)
+    df = _filter_generator(pd.read_parquet(CACHE_DIR / "generation.parquet"), generator)
     if text:
         txt = pd.read_parquet(CACHE_DIR / "generation_text.parquet")
         df = df.merge(txt, on=GEN_KEYS, how="left")
     return df
+
+
+def _filter_generator(df, generator):
+    if generator is None:
+        return df
+    keep = [generator] if isinstance(generator, str) else list(generator)
+    return df[df["generator"].isin(keep)].reset_index(drop=True)
+
+
+def load_decision(generator="BioMedLM"):
+    """
+    Per-query yes/no decision table (questions with a yes/no(/maybe) label only).
+    Same keys as load_generation (GEN_KEYS) and the same generator filter: join with
+    gen.merge(dec, on=GEN_KEYS, how="left").
+    """
+    _ensure_cache()
+    return _filter_generator(pd.read_parquet(CACHE_DIR / "decision.parquet"), generator)
 
 
 def load_reranker():
