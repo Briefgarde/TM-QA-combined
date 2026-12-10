@@ -294,7 +294,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run-name", required=True, help="output folder result/latency/<run-name>/")
     parser.add_argument("--generators", nargs="+", default=DEFAULT_GENERATORS)
-    parser.add_argument("--rerankers", nargs="+", default=list(RERANKERS))
+    parser.add_argument("--rerankers", nargs="*", default=list(RERANKERS),
+                        help="rerankers to time; give the flag with no value to skip them")
     parser.add_argument("--datasets", nargs="+", default=list(DATASETS))
     parser.add_argument("--n-queries", type=int, default=200)
     parser.add_argument("--reps", type=int, default=3)
